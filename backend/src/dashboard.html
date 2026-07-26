@@ -371,6 +371,7 @@
         <span class="k">Confidence</span><span id="ev-conf" class="v">&mdash;</span>
         <span class="k">Action</span><span id="ev-action" class="v">&mdash;</span>
         <span class="k">When</span><span id="ev-ts" class="v">&mdash;</span>
+        <span class="k">Last Alarm</span><span id="ev-last-alarm" class="v">&mdash;</span>
       </div>
       <!-- Deep-link to the full event detail page; shown only once a frame with an archive
            key has arrived (older live snapshots carry no key — see publish_evidence). -->
@@ -622,6 +623,9 @@
         const v = Number(t.soil_moisture_pct);
         tiles.push({ label: "Soil moisture", value: num(v, 0, " %"), cls: v < 25 ? "warn" : "" });
       }
+      if (t.radar_connected != null) {
+        tiles.push({ label: "Radar Sensor", value: t.radar_connected ? "CONNECTED" : "DISCONNECTED", cls: t.radar_connected ? "ok" : "bad" });
+      }
       if (t.reservoir_ok != null) {
         tiles.push({ label: "Reservoir", value: t.reservoir_ok ? "OK" : "EMPTY", cls: t.reservoir_ok ? "ok" : "bad" });
       }
@@ -729,6 +733,13 @@
         $("ev-action").className = "v";
         $("ev-ts").textContent = "—";
         const det = $("ev-detail"); if (det) det.style.display = "none";
+      }
+      
+      // Update Last Alarm
+      if (s.last_alarm_ts && Number(s.last_alarm_ts) > 0) {
+        $("ev-last-alarm").textContent = fmtTs(s.last_alarm_ts);
+      } else {
+        $("ev-last-alarm").textContent = "—";
       }
 
       // Node health + environment tiles.

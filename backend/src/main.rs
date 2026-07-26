@@ -118,6 +118,8 @@ struct StateResponse {
     latest_event: serde_json::Value,
     /// Garden-node liveness + telemetry for the health tiles.
     node: NodeStatus,
+    /// Timestamp of the most recent alarm (millis since epoch), or 0 if none.
+    last_alarm_ts: u64,
 }
 
 /// Control command body for `POST /api/control`.
@@ -1067,17 +1069,24 @@ fn garden_summary(store: &KVStore, gid: &str) -> (serde_json::Value, serde_json:
 /// resolves to the legacy flat keys, so single-tenant behavior is unchanged.
 fn build_state(gid: &str) -> StateResponse {
     let cfg = config_flags();
-    let (armed, override_stop, latest_event, telemetry) = match KVStore::open(STATE_STORE) {
+    let (armed, override_stop, latest_event, telemetry, last_alarm_ts) = match KVStore::open(STATE_STORE) {
         Ok(Some(store)) => {
             let (a, o) = flags_from(&store, cfg, gid);
             let (ev, tel) = garden_summary(&store, gid);
-            (a, o, ev, tel)
+            let last_ts = store
+                .lookup_str(&key(gid, "last_alarm_ts"))
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            (a, o, ev, tel, last_ts)
         }
         _ => (
             cfg.0,
             cfg.1,
             serde_json::Value::Null,
             serde_json::Value::Null,
+            0,
         ),
     };
     StateResponse {
@@ -1087,6 +1096,7 @@ fn build_state(gid: &str) -> StateResponse {
         continue_mitigation: continue_mitigation(armed, override_stop),
         latest_event,
         node: build_node_status(telemetry, now_ms()),
+        last_alarm_ts,
     }
 }
 
@@ -1263,6 +1273,7 @@ fn record_alarm_if_triggered(
         alarms::prune_by_count(&mut log, alarms::ALARM_LOG_CAP);
     }
     store.insert(&alarm_log_key(gid), serde_json::to_vec(&log)?)?;
+    store.insert(&key(gid, "last_alarm_ts"), now_ms().to_string())?;
     Ok(true)
 }
 

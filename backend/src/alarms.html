@@ -148,7 +148,7 @@
     function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
     function speciesText(s) { return !s || s === "none" ? "Unlabeled" : s; }
     function sysRead(a) { return a.action === "mitigate" ? "Deterrent fired" : "Flagged"; }
-    let CAN_MANAGE = false, CUR_PCT = 30, FILTER = "all", ALARMS = [];
+    let CAN_MANAGE = false, CUR_PCT = 30, FILTER = "all", ALARMS = [], GARDEN_ID = "";
 
     function renderRecs(recs) {
       const wrap = $("lp-recs"), sec = $("lp-recs-sec");
@@ -262,6 +262,7 @@
       CAN_MANAGE = !!data.can_manage;
       CUR_PCT = data.threshold_pct != null ? data.threshold_pct : CUR_PCT;
       ALARMS = data.alarms || [];
+      GARDEN_ID = data.garden_id || "";
       renderAlarms();
       renderRecs(data.recommendations || []);
       if (CAN_MANAGE) initCleanup();
@@ -315,7 +316,9 @@
         catch (e) { $("lp-clean-msg").textContent = "Cleanup failed."; }
       };
       $("lp-wipe").onclick = async function () {
-        const gid = prompt("Type the garden name to delete ALL alarms:");
+        const confirmName = GARDEN_ID || ($("garden-name") ? $("garden-name").textContent.trim() : "");
+        const msg = "Type the garden name" + (confirmName ? ' "' + confirmName + '"' : "") + " to delete ALL alarms:";
+        const gid = prompt(msg);
         if (!gid) return;
         $("lp-wipe-msg").textContent = "Deleting…";
         try { const r = await fetch("/api/alarms/wipe-all", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: gid }) });

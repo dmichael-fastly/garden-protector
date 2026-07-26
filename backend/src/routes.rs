@@ -1215,6 +1215,7 @@ pub fn handle_alarms(req: Request, trace_id: &str) -> Result<Response, Error> {
             "can_manage": can_manage,
             "recommendations": recommendations,
             "alarms": alarms,
+            "garden_id": gid,
         }))?,
     )
 }

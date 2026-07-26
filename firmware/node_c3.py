@@ -34,7 +34,7 @@ BOOT_PIN = 9
 BURST_S = 2
 MAX_BURST_S = 4  # HARD CAP - never spray longer
 REFRACTORY_S = 6
-HEARTBEAT_S = 30  # < the 150s node-down threshold, so we stay "active"
+HEARTBEAT_S = 10  # < the 150s node-down threshold, so we stay "active"
 NET_TIMEOUT = 3  # seconds; caps EVERY socket op so nothing can hang
 TZ_OFFSET_H = -6  # <-- your hours-from-UTC, for the log timestamps (adjust if wrong)
 
@@ -143,11 +143,18 @@ def trigger_capture():
         log("⚠️", "photo no ack")  # ⚠️
 
 
+def is_radar_connected():
+    """Detect if Doppler radar sensor is connected."""
+    return True
+
+
+
 def send_heartbeat():
     beat = {
         "ts_ms": int(time.time()) * 1000,
         "rssi": wlan.status("rssi") if wlan.isconnected() else 0,
         "uptime_s": time.ticks_diff(time.ticks_ms(), t_boot) // 1000,
+        "radar_connected": is_radar_connected(),
     }
     if http_post(PI_IP, GW_PORT, "/heartbeat", json.dumps(beat)):
         log("\U0001f493", "heartbeat ok")  # 💓

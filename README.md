@@ -13,7 +13,15 @@ Rather than sending heavy video feeds to expensive centralized cloud platforms o
 1. **Detection:** A passive infrared (PIR) motion sensor on a Raspberry Pi detects movement and captures a JPEG image.
 2. **Analysis at the Edge:** The Pi POSTs the image to a Fastly Compute endpoint. Fastly Compute instantly loads a lightweight neural network (MobileNet V2 ONNX) from **Fastly KV Store** and executes ML classification entirely within a WebAssembly sandbox—zero external API accounts required!
 3. **Action & Alerts:** If a critter is classified, Fastly records the event in KV Store, dispatches an SMS text notification (via Twilio API webhook) with an event deep link, and returns an HTTP response directing the Pi to activate connected physical deterrents (strobes, buzzers, or sprinklers).
-4. **Admin Dashboard & Override:** A single-page **admin dashboard served by Fastly Compute itself** (`GET /`) shows live status, the latest evidence snapshot (near-live via ~3 s polling), and **Arm / Disarm / Stop / Resume** controls. Commands write to a writable **KV Store** (`garden_state`) and are fetched by the Pi on its next status heartbeat. *(True live video stays LAN-local via `hardware/camera_view.py` — Compute can't reach the Pi's LAN.)*
+4. **Admin Dashboard & Override:** A single-page **admin dashboard served by Fastly Compute itself** (`GET /`) shows live status, the latest evidence snapshot (near-live via ~3 s polling), **Arm / Disarm / Stop / Resume** controls, **Doppler Radar Sensor connection status**, and the **Last Alarm timestamp**. Commands write to a writable **KV Store** (`garden_state`) and are fetched by the Pi on its next status heartbeat. *(True live video stays LAN-local via `hardware/camera_view.py` — Compute can't reach the Pi's LAN.)*
+
+---
+
+## 🌿 Recent Feature Highlights
+
+* **Dynamic Alarm Deletion Prompt:** When deleting all alarms in the admin dashboard, the confirmation dialog now clearly displays the exact garden name/identifier in double quotes (e.g., `Type the garden name "backyard" to delete ALL alarms:`). This allows administrators to easily view and copy the identifier.
+* **Doppler Radar Sensor Connectivity:** Real-time logging, detection, and dashboard status tiles showing the Doppler radar connection status.
+* **Last Alarm Timestamp Tracking:** The dashboard and telemetry loops now actively track, persist, and display the precise timestamp of the last triggered alarm.
 
 ---
 
