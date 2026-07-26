@@ -19,7 +19,7 @@ Rather than sending heavy video feeds to expensive centralized cloud platforms o
 
 ## 🌿 Recent Feature Highlights
 
-* **Dynamic Alarm Deletion Prompt:** When deleting all alarms in the admin dashboard, the confirmation dialog now clearly displays the exact garden name/identifier in double quotes (e.g., `Type the garden name "backyard" to delete ALL alarms:`). This allows administrators to easily view and copy the identifier.
+* **Dynamic Alarm Deletion Prompt:** When deleting all alarms in the admin dashboard, the confirmation dialog now clearly displays the exact garden name/identifier in single quotes (e.g., `Type the garden name 'backyard' to delete ALL alarms:`). This allows administrators to easily view and copy the identifier.
 * **Doppler Radar Sensor Connectivity:** Real-time logging, detection, and dashboard status tiles showing the Doppler radar connection status.
 * **Last Alarm Timestamp Tracking:** The dashboard and telemetry loops now actively track, persist, and display the precise timestamp of the last triggered alarm.
 

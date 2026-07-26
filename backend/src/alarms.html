@@ -317,7 +317,7 @@
       };
       $("lp-wipe").onclick = async function () {
         const confirmName = GARDEN_ID || ($("garden-name") ? $("garden-name").textContent.trim() : "");
-        const msg = "Type the garden name" + (confirmName ? ' "' + confirmName + '"' : "") + " to delete ALL alarms:";
+        const msg = "Type the garden name" + (confirmName ? " '" + confirmName + "'" : "") + " to delete ALL alarms:";
         const gid = prompt(msg);
         if (!gid) return;
         $("lp-wipe-msg").textContent = "Deleting…";
