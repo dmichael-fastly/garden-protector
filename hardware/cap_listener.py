@@ -57,6 +57,34 @@ LISTEN = ("0.0.0.0", 8091)
 GARDEN = "YOUR_GARDEN_ID"
 DEVICE = "YOUR_DEVICE_ID"  # has can_trigger_alarm=true
 NODE = "YOUR_NODE_ID"
+
+# Fallback dynamic resolution from .env
+if GARDEN == "YOUR_GARDEN_ID" or DEVICE == "YOUR_DEVICE_ID" or NODE == "YOUR_NODE_ID":
+    GARDEN = os.environ.get("GP_GARDEN_ID", GARDEN)
+    DEVICE = os.environ.get("GP_DEVICE_ID", DEVICE)
+    NODE = os.environ.get("GP_NODE_ID", NODE)
+    
+    _env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if os.path.exists(_env_path):
+        try:
+            with open(_env_path, "r") as _f:
+                for _line in _f:
+                    _line = _line.strip()
+                    if not _line or _line.startswith("#"):
+                        continue
+                    if "=" in _line:
+                        _k, _v = _line.split("=", 1)
+                        _k = _k.strip()
+                        _v = _v.strip().strip('"').strip("'")
+                        if _k == "GP_GARDEN_ID" and GARDEN == "YOUR_GARDEN_ID":
+                            GARDEN = _v
+                        elif _k == "GP_DEVICE_ID" and DEVICE == "YOUR_DEVICE_ID":
+                            DEVICE = _v
+                        elif _k == "GP_NODE_ID" and NODE == "YOUR_NODE_ID":
+                            NODE = _v
+        except Exception:
+            pass
+
 TRIGGER_REASON = "radar motion"
 
 # ---- capture-burst tuning (radar trips early -> sample across a window) ----

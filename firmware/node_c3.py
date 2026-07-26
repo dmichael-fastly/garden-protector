@@ -16,12 +16,13 @@ from machine import Pin
 import network, socket, json, time
 
 # ---- Wi-Fi (2.4GHz only) — fill these in on the board; do NOT commit real creds ----
-SSID = "YOUR_WIFI_SSID"
-PASSWORD = "YOUR_WIFI_PASSWORD"
+SSID = "Drew's Router"
+PASSWORD = "phishhead"
 
 # ---- Pi (raw IP; MicroPython can't resolve .local/mDNS) ----
-PI_IP = "YOUR_PI_IP"
-CAP_PORT = 8091  # Pi listener: /trigger (capture+alarm) AND /heartbeat (-> telemetry as this device)
+PI_IP = "10.0.0.188"
+GW_PORT = 8088   # Pi gateway listener: /heartbeat (updates LAN portal state)
+CAP_PORT = 8091  # Pi camera listener: /trigger (capture+alarm)
 
 # ---- pins ----
 RADAR_PIN = 3
@@ -145,16 +146,10 @@ def trigger_capture():
 def send_heartbeat():
     beat = {
         "ts_ms": int(time.time()) * 1000,
-        "battery_voltage": 4.12,
         "rssi": wlan.status("rssi") if wlan.isconnected() else 0,
         "uptime_s": time.ticks_diff(time.ticks_ms(), t_boot) // 1000,
-        "temperature_c": 18.5,
-        "humidity_pct": 64,
-        "rainfall_mm": 0.0,
-        "raining": False,
-        "lux_level": 200.0,
     }
-    if http_post(PI_IP, CAP_PORT, "/heartbeat", json.dumps(beat)):
+    if http_post(PI_IP, GW_PORT, "/heartbeat", json.dumps(beat)):
         log("\U0001f493", "heartbeat ok")  # 💓
     else:
         log("\U0001f494", "heartbeat no ack")  # 💔

@@ -411,15 +411,15 @@
           <div id="val-node-seen" class="sub">&mdash;</div>
           <div class="node-cta">Tap to set up &rarr;</div>
         </div>
-        <div class="badge">
+        <div id="badge-batt" class="badge">
           <div class="label">Battery</div>
           <div id="val-batt" class="value">&mdash;</div>
         </div>
-        <div class="badge">
+        <div id="badge-temp" class="badge">
           <div class="label">Temperature</div>
           <div id="val-temp" class="value">&mdash;</div>
         </div>
-        <div class="badge">
+        <div id="badge-humidity" class="badge">
           <div class="label">Humidity</div>
           <div id="val-humidity" class="value">&mdash;</div>
         </div>
@@ -427,6 +427,11 @@
           <div class="label">Rain</div>
           <div id="val-rain" class="value">&mdash;</div>
           <div id="val-rain-sub" class="sub">&mdash;</div>
+        </div>
+        <div id="badge-wifi" class="badge">
+          <div class="label">Wi-Fi Signal</div>
+          <div id="val-wifi" class="value">&mdash;</div>
+          <div id="val-wifi-sub" class="sub">&mdash;</div>
         </div>
       </div>
       <div id="opt-note" class="optnote" style="display:none">Optional peripherals (shown when fitted &amp; reporting):</div>
@@ -538,19 +543,70 @@
       $("val-node-seen").textContent = node ? fmtAgo(node.seconds_since) : "—";
 
       const t = node && node.telemetry && typeof node.telemetry === "object" ? node.telemetry : null;
-      $("val-batt").textContent = t ? num(t.battery_voltage, 2, " V") : "—";
-      $("val-temp").textContent = t ? num(t.temperature_c, 1, " °C") : "—";
-      $("val-humidity").textContent = t ? num(t.humidity_pct, 0, " %") : "—";
 
-      // Rain tile doubles as the spray-suppression indicator.
-      const rainBadge = $("badge-rain");
-      const raining = !!(t && t.raining);
-      rainBadge.className = "badge" + (raining ? " raining" : "");
-      $("val-rain").textContent = t && (t.raining != null) ? (raining ? "RAINING" : "Dry") : "—";
-      const mm = t && t.rainfall_mm != null ? num(t.rainfall_mm, 1, " mm") : null;
-      $("val-rain-sub").textContent = raining
-        ? "spray suppressed" + (mm ? " · " + mm : "")
-        : (mm ? mm : "—");
+      // Update & toggle Battery
+      if (t && t.battery_voltage != null) {
+        $("badge-batt").style.display = "block";
+        $("val-batt").textContent = num(t.battery_voltage, 2, " V");
+      } else {
+        $("badge-batt").style.display = "none";
+      }
+
+      // Update & toggle Temperature
+      if (t && t.temperature_c != null) {
+        $("badge-temp").style.display = "block";
+        $("val-temp").textContent = num(t.temperature_c, 1, " °C");
+      } else {
+        $("badge-temp").style.display = "none";
+      }
+
+      // Update & toggle Humidity
+      if (t && t.humidity_pct != null) {
+        $("badge-humidity").style.display = "block";
+        $("val-humidity").textContent = num(t.humidity_pct, 0, " %");
+      } else {
+        $("badge-humidity").style.display = "none";
+      }
+
+      // Update & toggle Rain
+      if (t && (t.raining != null || t.rainfall_mm != null)) {
+        $("badge-rain").style.display = "block";
+        const raining = !!t.raining;
+        $("badge-rain").className = "badge" + (raining ? " raining" : "");
+        $("val-rain").textContent = raining ? "RAINING" : "Dry";
+        const mm = t.rainfall_mm != null ? num(t.rainfall_mm, 1, " mm") : null;
+        $("val-rain-sub").textContent = raining
+          ? "spray suppressed" + (mm ? " · " + mm : "")
+          : (mm ? mm : "—");
+      } else {
+        $("badge-rain").style.display = "none";
+      }
+
+      // Update & toggle Wi-Fi Signal Strength (RSSI)
+      if (t && t.rssi != null) {
+        $("badge-wifi").style.display = "block";
+        const rssi = Number(t.rssi);
+        let quality = "Unknown";
+        let colorClass = "";
+        if (rssi >= -55) {
+          quality = "Excellent";
+          colorClass = "ok";
+        } else if (rssi >= -70) {
+          quality = "Good";
+          colorClass = "ok";
+        } else if (rssi >= -85) {
+          quality = "Fair";
+          colorClass = "warn";
+        } else {
+          quality = "Poor";
+          colorClass = "bad";
+        }
+        $("badge-wifi").className = "badge " + colorClass;
+        $("val-wifi").textContent = quality;
+        $("val-wifi-sub").textContent = rssi + " dBm";
+      } else {
+        $("badge-wifi").style.display = "none";
+      }
 
       renderOptional(t);
     }
