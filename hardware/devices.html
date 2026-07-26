@@ -115,25 +115,25 @@
     .modal-back { position: fixed; inset: 0; background: var(--scrim); display: none;
       align-items: center; justify-content: center; padding: 20px; z-index: 50; }
     .modal-back.show { display: flex; }
-    .modal { background: var(--panel); border: 1px solid var(--hairline); border-radius: var(--radius-lg); width: 100%;
+    .devices-modal { background: var(--panel); border: 1px solid var(--hairline); border-radius: var(--radius-lg); width: 100%;
       max-width: 580px; max-height: 86vh; overflow: auto; padding: 24px 26px; box-shadow: var(--shadow-overlay); }
-    .modal-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
-    .modal h3 { margin: 0; font-size: 20px; font-weight: 700; }
-    .modal .x { display: inline-flex; align-items: center; justify-content: center; background: var(--panel-2);
+    .devices-modal-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .devices-modal h3 { margin: 0; font-size: 20px; font-weight: 700; }
+    .devices-modal .x { display: inline-flex; align-items: center; justify-content: center; background: var(--panel-2);
       border: 1px solid var(--hairline); color: var(--text); cursor: pointer; width: 32px; height: 32px;
       border-radius: var(--radius-sm); line-height: 1; transition: color .12s ease, border-color .12s ease; }
-    .modal .x:hover { color: var(--text); border-color: var(--muted); }
-    .modal h4 { margin: 22px 0 4px; font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
-    .modal h4 .gi { display: inline-flex; color: var(--muted); }
-    .modal h4 .gi .gp-ic { width: 19px; height: 19px; }
-    .modal p { margin: 4px 0; color: var(--muted); font-size: 14px; }
-    .modal .glossary { display: grid; grid-template-columns: 30px 1fr; gap: 8px 10px; margin-top: 8px; }
-    .modal .glossary .gi { display: inline-flex; align-items: center; justify-content: center; }
-    .modal .glossary .gi .gp-ic { width: 20px; height: 20px; }
-    .modal .glossary .gt { font-size: 14px; }
-    .modal .glossary .gt b { color: var(--text); }
-    .modal .glossary .gt span { color: var(--muted); }
-    .modal .hl { background: color-mix(in srgb, var(--blue) 16%, transparent); border-radius: var(--radius-sm);
+    .devices-modal .x:hover { color: var(--text); border-color: var(--muted); }
+    .devices-modal h4 { margin: 22px 0 4px; font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+    .devices-modal h4 .gi { display: inline-flex; color: var(--muted); }
+    .devices-modal h4 .gi .gp-ic { width: 19px; height: 19px; }
+    .devices-modal p { margin: 4px 0; color: var(--muted); font-size: 14px; }
+    .devices-modal .glossary { display: grid; grid-template-columns: 30px 1fr; gap: 8px 10px; margin-top: 8px; }
+    .devices-modal .glossary .gi { display: inline-flex; align-items: center; justify-content: center; }
+    .devices-modal .glossary .gi .gp-ic { width: 20px; height: 20px; }
+    .devices-modal .glossary .gt { font-size: 14px; }
+    .devices-modal .glossary .gt b { color: var(--text); }
+    .devices-modal .glossary .gt span { color: var(--muted); }
+    .devices-modal .hl { background: color-mix(in srgb, var(--blue) 16%, transparent); border-radius: var(--radius-sm);
       padding: 2px 6px; margin: 0 -6px; transition: background 1.2s ease; }
 
     /* Responsive overrides (header chrome is handled by the shared partial). */
@@ -174,10 +174,10 @@
     <div class="dev" id="manual"></div>
   </main>
 
-  <!-- Help modal (one shared dialog; the ⓘ pills open it at the right section). -->
+  <!-- Help modal (one shared dialog; the ⓘ pills open it at the right section). ---->
   <div class="modal-back" id="help-back">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
-      <div class="modal-top">
+    <div class="devices-modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="devices-modal-top">
         <h3 id="help-title">How this page works</h3>
         <button class="x" id="help-close" type="button" aria-label="Close"><svg class="gp-ic"><use href="#gp-x"/></svg></button>
       </div>
@@ -211,8 +211,8 @@
 
   <!-- Edit modal -->
   <div class="modal-back" id="edit-back">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-title">
-      <div class="modal-top">
+    <div class="devices-modal" role="dialog" aria-modal="true" aria-labelledby="edit-title">
+      <div class="devices-modal-top">
         <h3 id="edit-title">Edit gadget</h3>
         <button class="x" id="edit-close" type="button" aria-label="Close" onclick="closeEditModal()"><svg class="gp-ic"><use href="#gp-x"/></svg></button>
       </div>
@@ -333,8 +333,8 @@
 
   <!-- Remove confirmation modal -->
   <div class="modal-back" id="remove-back">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="remove-title" style="max-width: 480px;">
-      <div class="modal-top">
+    <div class="devices-modal" role="dialog" aria-modal="true" aria-labelledby="remove-title" style="max-width: 480px;">
+      <div class="devices-modal-top">
         <h3 id="remove-title" style="color: var(--red-ink);">Remove Gadget?</h3>
         <button class="x" id="remove-close" type="button" aria-label="Close" onclick="closeRemoveModal()"><svg class="gp-ic"><use href="#gp-x"/></svg></button>
       </div>
@@ -1007,7 +1007,7 @@
         if (target && key !== "top") {
           target.classList.add("hl"); lastHl = target;
           target.scrollIntoView({ block: "start", behavior: "smooth" });
-        } else { back.querySelector(".modal").scrollTop = 0; }
+        } else { back.querySelector(".devices-modal").scrollTop = 0; }
       }
       function close() { back.classList.remove("show"); if (lastHl) { lastHl.classList.remove("hl"); lastHl = null; } }
       // Event delegation: any [data-help] pill opens the modal at its section.
