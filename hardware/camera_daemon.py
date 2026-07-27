@@ -35,6 +35,7 @@ Examples
     python3 hardware/camera_daemon.py --backend http://localhost:7878 --garden home \\
         --camera csi-cam=ribbon --camera usb-cam=usb:/dev/video1
 """
+
 import argparse
 import glob
 import json
@@ -58,35 +59,46 @@ except ImportError:  # plain-script execution
 
 try:
     import cv2
+
     OPENCV_AVAILABLE = True
 except Exception:  # noqa: BLE001 — cv2 is optional (USB path only)
     OPENCV_AVAILABLE = False
 
 CAMERA_TYPES = ("camera_csi", "camera_usb")
-SOI = b"\xff\xd8"   # JPEG start-of-image
-EOI = b"\xff\xd9"   # JPEG end-of-image
+SOI = b"\xff\xd8"  # JPEG start-of-image
+EOI = b"\xff\xd9"  # JPEG end-of-image
 
 # Daylight-only / night-motion tuning (see pi_config for the user-facing settings).
-NIGHT_POLL_S = 1.0          # how often to sample frames for motion when it's dark
-MOTION_COOLDOWN_S = 15.0    # min seconds between motion uploads, per camera (anti-storm)
-MOTION_PIXEL_DELTA = 25     # per-pixel abs-diff (0-255) for a pixel to count as "changed"
-MOTION_AREA_FRAC = 0.02     # fraction of the frame that must change to call it "motion"
-DARK_MARGIN = 10            # hysteresis: brightness must clear dark_below+this to call it day
+NIGHT_POLL_S = 1.0  # how often to sample frames for motion when it's dark
+MOTION_COOLDOWN_S = 15.0  # min seconds between motion uploads, per camera (anti-storm)
+MOTION_PIXEL_DELTA = 25  # per-pixel abs-diff (0-255) for a pixel to count as "changed"
+MOTION_AREA_FRAC = 0.02  # fraction of the frame that must change to call it "motion"
+DARK_MARGIN = 10  # hysteresis: brightness must clear dark_below+this to call it day
 
 # Per-camera MOTION TRIGGER watcher — escalates CONFIRMED movement to the edge as an ALARM
 # (marked with HEADER_TRIGGER). This is distinct from the night-capture-on-motion path above,
 # which only fills History after dark and is never marked. The per-camera knobs (cadence,
 # confirm-frames, sensitivity, cooldown, monitor-zone ROI) come from pi_config.motion_settings();
 # the values below are the fixed detection-engine constants.
-MOTION_AREA_MIN = 0.004     # most-sensitive changed-area threshold (sensitivity = 1.0)
-MOTION_AREA_MAX = 0.08      # least-sensitive changed-area threshold (sensitivity = 0.0)
-MOTION_BG_ALPHA = 0.1       # running-average background learning rate per motion sample
-MOTION_WARMUP_SAMPLES = 3   # ignore the first N samples after (re)start so the background settles
-MOTION_BRIGHTNESS_JUMP = 30.0  # ROI mean-luminance change (0-255) read as a light shift, not motion
-MOTION_PREROLL = 6          # recent sample frames kept in memory, flushed locally when an event fires
-MOTION_EVENTS_KEEP = 50     # max per-camera motion-event folders kept on local disk (count cap)
-MOTION_EVENTS_MAX_AGE_S = 30 * 24 * 3600  # ...and an AGE cap so a low-traffic camera's evidence
-                            # doesn't linger forever (mirrors the 30-day cloud sweep)
+MOTION_AREA_MIN = 0.004  # most-sensitive changed-area threshold (sensitivity = 1.0)
+MOTION_AREA_MAX = 0.08  # least-sensitive changed-area threshold (sensitivity = 0.0)
+MOTION_BG_ALPHA = 0.1  # running-average background learning rate per motion sample
+MOTION_WARMUP_SAMPLES = (
+    3  # ignore the first N samples after (re)start so the background settles
+)
+MOTION_BRIGHTNESS_JUMP = (
+    30.0  # ROI mean-luminance change (0-255) read as a light shift, not motion
+)
+MOTION_PREROLL = (
+    6  # recent sample frames kept in memory, flushed locally when an event fires
+)
+MOTION_EVENTS_KEEP = (
+    50  # max per-camera motion-event folders kept on local disk (count cap)
+)
+MOTION_EVENTS_MAX_AGE_S = (
+    30 * 24 * 3600
+)  # ...and an AGE cap so a low-traffic camera's evidence
+# doesn't linger forever (mirrors the 30-day cloud sweep)
 _DEFAULT_MOTION_DIR = "/var/lib/garden-protector/motion"
 _FALLBACK_MOTION_DIR = os.path.expanduser("~/.local/state/garden-protector/motion")
 
@@ -99,6 +111,7 @@ def _log(msg):
 # PURE helpers (device->source mapping, registry discovery, MJPEG framing).
 # These have NO hardware/network side effects so they are unit-tested directly.
 # ---------------------------------------------------------------------------
+
 
 def parse_video_node(s):
     """Extract a ``/dev/videoN`` path from a device id or name, else ``""``.
@@ -123,9 +136,11 @@ def device_source(dev):
     if t == "camera_csi":
         return "ribbon"
     if t == "camera_usb":
-        node = (parse_video_node(dev.get("device_id", ""))
-                or parse_video_node(dev.get("name", ""))
-                or "/dev/video1")
+        node = (
+            parse_video_node(dev.get("device_id", ""))
+            or parse_video_node(dev.get("name", ""))
+            or "/dev/video1"
+        )
         return f"usb:{node}"
     raise ValueError(f"device {dev.get('device_id')!r} is not a camera (type={t!r})")
 
@@ -136,8 +151,7 @@ def discover_cameras(mirror, gid):
     out = []
     devices = (((mirror or {}).get("devices") or {}).get(gid) or {}).get("devices", [])
     for d in devices:
-        if (d.get("type") in CAMERA_TYPES
-                and (d.get("status") or "active") != "removed"):
+        if d.get("type") in CAMERA_TYPES and (d.get("status") or "active") != "removed":
             try:
                 out.append((d["device_id"], device_source(d)))
             except (ValueError, KeyError):
@@ -150,6 +164,7 @@ class MjpegSplitter:
     found so far. rpicam-vid emits concatenated JPEGs (an MJPEG byte stream); this
     carves them back into individual frames on SOI/EOI boundaries. Pure + testable
     (no I/O), and tolerant of frames split across read() chunks."""
+
     def __init__(self, max_buffer=8 * 1024 * 1024):
         self._buf = bytearray()
         self._max = max_buffer
@@ -166,7 +181,7 @@ class MjpegSplitter:
                 # Incomplete frame; drop leading garbage before the SOI to bound RAM.
                 if start > 0:
                     del self._buf[:start]
-                if len(self._buf) > self._max:   # runaway / not really MJPEG -> reset
+                if len(self._buf) > self._max:  # runaway / not really MJPEG -> reset
                     self._buf.clear()
                 break
             end += 2
@@ -179,6 +194,7 @@ class MjpegSplitter:
 # Latest-frame buffer — one per camera. Writers (capture loop) set frames; readers
 # (MJPEG streamers, the push thread) take the latest or block for the next one.
 # ---------------------------------------------------------------------------
+
 
 class FrameBuffer:
     def __init__(self):
@@ -215,11 +231,13 @@ class FrameBuffer:
 # fps only while a viewer is connected.
 # ---------------------------------------------------------------------------
 
+
 class _AnyEvent:
     """Duck-typed Event that's "set" when ANY underlying event is. Lets a capture
     source stop on EITHER the global shutdown OR a per-camera fps-change request.
     ``wait`` delegates to the first (global) event — a pending restart is caught by the
     source's own ``is_set()`` check on its next frame (≤ one frame period)."""
+
     def __init__(self, *evts):
         self._evts = evts
 
@@ -235,6 +253,7 @@ class CaptureControl:
     the MJPEG stream, else the IDLE rate. Crossing 0<->1 viewers sets ``restart`` so the
     capture loop rebuilds the source at the new rate. The camera is never stopped — only
     its frame rate (and thus CPU) drops — so cloud snapshots + night motion keep working."""
+
     def __init__(self, idle_fps, live_fps):
         self.idle_fps = max(1, int(idle_fps))
         self.live_fps = max(self.idle_fps, int(live_fps))
@@ -255,14 +274,14 @@ class CaptureControl:
             self._viewers += 1
             first = self._viewers == 1
         if first:
-            self.restart.set()   # idle -> live: rebuild at full fps now
+            self.restart.set()  # idle -> live: rebuild at full fps now
 
     def remove_viewer(self):
         with self._lock:
             self._viewers = max(0, self._viewers - 1)
             now_idle = self._viewers == 0
         if now_idle:
-            self.restart.set()   # live -> idle: rebuild at the low fps
+            self.restart.set()  # live -> idle: rebuild at the low fps
 
 
 def _ribbon_req_fps(fps):
@@ -276,22 +295,38 @@ def _ribbon_req_fps(fps):
 # Continuous capture sources — open the device ONCE and yield frames until stop.
 # ---------------------------------------------------------------------------
 
+
 class RibbonStream:
     """CSI camera as a continuous MJPEG stream via ``rpicam-vid --codec mjpeg``."""
+
     def __init__(self, *, width, height, fps):
         self.width, self.height, self.fps = width, height, fps
 
     def frames(self, stop_evt):
         import subprocess
+
         # rpicam-vid under-delivers vs the requested --framerate (and `--inline` is an
         # H264-only flag that hurts MJPEG), so request ABOVE the target (~1.6x) — but
         # HONOUR low targets so an idle camera actually drops to a low rate (the old code
         # forced >=30, pinning the CSI cam at ~22fps/~30% CPU even with nobody watching).
         req_fps = _ribbon_req_fps(self.fps)
         cmd = [
-            "rpicam-vid", "-t", "0", "--codec", "mjpeg", "--nopreview",
-            "--framerate", str(req_fps), "--quality", "70",
-            "--width", str(self.width), "--height", str(self.height), "-o", "-",
+            "rpicam-vid",
+            "-t",
+            "0",
+            "--codec",
+            "mjpeg",
+            "--nopreview",
+            "--framerate",
+            str(req_fps),
+            "--quality",
+            "70",
+            "--width",
+            str(self.width),
+            "--height",
+            str(self.height),
+            "-o",
+            "-",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         splitter = MjpegSplitter()
@@ -318,6 +353,7 @@ class RibbonStream:
 
 class USBStream:
     """USB/UVC camera as a continuous stream via OpenCV ``VideoCapture`` kept open."""
+
     def __init__(self, *, device, width, height, fps):
         self.device, self.width, self.height, self.fps = device, width, height, fps
 
@@ -350,6 +386,7 @@ class USBStream:
 
 class MockStream:
     """A fixed JPEG served on a timer — for tests / no-hardware smoke runs."""
+
     def __init__(self, *, path, fps):
         self.path, self.fps = path, fps
 
@@ -362,7 +399,9 @@ class MockStream:
             stop_evt.wait(period)
 
 
-def make_stream(source, *, width, height, fps, mock_fixture="tests/fixtures/raccoon.jpg"):
+def make_stream(
+    source, *, width, height, fps, mock_fixture="tests/fixtures/raccoon.jpg"
+):
     """Resolve a SOURCE token (``ribbon`` | ``usb[:/dev/videoN]`` | ``mock[:path]``)
     to a continuous stream — the streaming counterpart of
     :func:`camera_pusher.make_camera`."""
@@ -383,6 +422,7 @@ def make_stream(source, *, width, height, fps, mock_fixture="tests/fixtures/racc
 # Worker loops — capture (per camera) + the slow edge push (all cameras).
 # ---------------------------------------------------------------------------
 
+
 def _capture_loop(name, make, control, buf, stop_evt, clock=time.time):
     """Own one camera: pump its frames into ``buf`` forever, at ``control``'s current fps.
     ``make(fps)`` builds a fresh source for the given rate. When the viewer count crosses
@@ -392,7 +432,7 @@ def _capture_loop(name, make, control, buf, stop_evt, clock=time.time):
     while not stop_evt.is_set():
         fps = control.desired_fps()
         control.restart.clear()
-        stopper = _AnyEvent(stop_evt, control.restart)   # stop on shutdown OR fps change
+        stopper = _AnyEvent(stop_evt, control.restart)  # stop on shutdown OR fps change
         try:
             stream = make(fps)
             got = 0
@@ -406,7 +446,9 @@ def _capture_loop(name, make, control, buf, stop_evt, clock=time.time):
         except Exception as e:  # noqa: BLE001 — monitoring path, never fatal
             _log(f"{name}: capture error -> {e}; retrying in 2s")
         if control.restart.is_set():
-            stop_evt.wait(0.3)   # fps change: brief settle for device release, then rebuild
+            stop_evt.wait(
+                0.3
+            )  # fps change: brief settle for device release, then rebuild
             continue
         stop_evt.wait(2.0)
 
@@ -421,15 +463,21 @@ def _encode_for_upload(jpeg, max_w, max_h, quality):
         return jpeg
     try:
         import numpy as np
+
         arr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
         if arr is None:
             return jpeg
         h, w = arr.shape[:2]
         scale = min(1.0, max_w / w, max_h / h)
         if scale < 1.0:
-            arr = cv2.resize(arr, (max(1, int(w * scale)), max(1, int(h * scale))),
-                             interpolation=cv2.INTER_AREA)
-        ok, enc = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+            arr = cv2.resize(
+                arr,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, enc = cv2.imencode(
+            ".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+        )
         return enc.tobytes() if ok else jpeg
     except Exception:  # noqa: BLE001 — never break the upload on a resize hiccup
         return jpeg
@@ -444,12 +492,15 @@ def _decode_gray_small(jpeg, width=320):
         return None
     try:
         import numpy as np
+
         arr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
         if arr is None:
             return None
         h, w = arr.shape[:2]
         if w > width:
-            arr = cv2.resize(arr, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA)
+            arr = cv2.resize(
+                arr, (width, max(1, int(h * width / w))), interpolation=cv2.INTER_AREA
+            )
         return cv2.GaussianBlur(arr, (5, 5), 0)
     except Exception:  # noqa: BLE001
         return None
@@ -460,6 +511,7 @@ def _brightness(gray):
     if gray is None:
         return None
     import numpy as np
+
     return float(np.mean(gray))
 
 
@@ -468,15 +520,21 @@ def _motion_score(prev, cur):
     between two grayscale frames. 0.0 when either frame is missing or shapes differ —
     so the first night frame (no reference yet) never counts as motion. Pure numpy
     (no cv2), so it's unit-testable without OpenCV."""
-    if prev is None or cur is None or getattr(prev, "shape", None) != getattr(cur, "shape", None):
+    if (
+        prev is None
+        or cur is None
+        or getattr(prev, "shape", None) != getattr(cur, "shape", None)
+    ):
         return 0.0
     import numpy as np
+
     diff = np.abs(prev.astype(np.int16) - cur.astype(np.int16))
     changed = int(np.count_nonzero(diff > MOTION_PIXEL_DELTA))
     return changed / float(diff.size or 1)
 
 
 # --- motion-trigger detection engine (pure numpy; unit-testable without OpenCV) -----------
+
 
 def _crop_roi(gray, roi):
     """Crop a grayscale ndarray to a normalized monitor-zone ROI ``{x,y,w,h}`` (each 0-1).
@@ -500,9 +558,14 @@ def _motion_vs_bg(bg, cur):
     sample, with no background yet, never counts as motion). A background model (vs a raw
     prev-frame diff) means a subject that pauses doesn't vanish and slow light drift is absorbed.
     Pure numpy."""
-    if bg is None or cur is None or getattr(bg, "shape", None) != getattr(cur, "shape", None):
+    if (
+        bg is None
+        or cur is None
+        or getattr(bg, "shape", None) != getattr(cur, "shape", None)
+    ):
         return 0.0
     import numpy as np
+
     diff = np.abs(bg.astype(np.float32) - cur.astype(np.float32))
     changed = int(np.count_nonzero(diff > MOTION_PIXEL_DELTA))
     return changed / float(diff.size or 1)
@@ -512,6 +575,7 @@ def _blend_bg(bg, cur, alpha):
     """Exponential-moving-average background update: ``bg = (1-alpha)*bg + alpha*cur``. Seeds with
     ``cur`` on first use or a shape change. Returns a float32 ndarray. Pure numpy."""
     import numpy as np
+
     c = cur.astype(np.float32)
     if bg is None or getattr(bg, "shape", None) != getattr(c, "shape", None):
         return c.copy()
@@ -529,7 +593,7 @@ def _resolve_motion_dir():
     """First writable base dir for the local motion ring buffer (env override wins), or None if
     none is writable — in which case event frames just aren't persisted (the trigger still fires)."""
     env = os.environ.get("GP_MOTION_DIR")
-    for base in ([env] if env else [_DEFAULT_MOTION_DIR, _FALLBACK_MOTION_DIR]):
+    for base in [env] if env else [_DEFAULT_MOTION_DIR, _FALLBACK_MOTION_DIR]:
         try:
             os.makedirs(base, exist_ok=True)
             if os.access(base, os.W_OK):
@@ -553,7 +617,9 @@ def _flush_motion_event(base, did, samples, ts):
         for i, (_t, jpeg) in enumerate(samples):
             with open(os.path.join(ev_dir, f"{i:03d}.jpg"), "wb") as f:
                 f.write(jpeg)
-        events = sorted(d for d in glob.glob(os.path.join(cam_dir, "*")) if os.path.isdir(d))
+        events = sorted(
+            d for d in glob.glob(os.path.join(cam_dir, "*")) if os.path.isdir(d)
+        )
         # Count cap: drop the oldest folders past MOTION_EVENTS_KEEP.
         stale = events[:-MOTION_EVENTS_KEEP] if len(events) > MOTION_EVENTS_KEEP else []
         # Age cap: also drop folders older than MOTION_EVENTS_MAX_AGE_S (the folder name is the
@@ -579,19 +645,41 @@ def _flush_motion_event(base, did, samples, ts):
         pass
 
 
-def _push_one(cfg, did, jpeg, max_w, max_h, jpeg_q, *, reason="", capture_ts=None, batch="", trigger=""):
+def _push_one(
+    cfg,
+    did,
+    jpeg,
+    max_w,
+    max_h,
+    jpeg_q,
+    *,
+    reason="",
+    capture_ts=None,
+    batch="",
+    trigger="",
+):
     """Shrink + POST one camera frame to the edge; log the verdict (never act on it).
     ``capture_ts``/``batch`` (optional) correlate this frame with the other cameras pushed
     in the same tick — see :func:`camera_pusher.build_headers`. ``trigger`` (optional) marks
     this push as a genuine alarm trigger EVENT (e.g. confirmed motion) so the edge records an
     alarm; routine cadence pushes leave it empty and stay History-only."""
     payload = _encode_for_upload(jpeg, max_w, max_h, jpeg_q)
-    headers = _pusher.build_headers(cfg.garden, did, cfg.node_id, cfg.token, _pusher.new_trace(),
-                                    capture_ts=capture_ts, batch=batch, trigger=trigger)
+    headers = _pusher.build_headers(
+        cfg.garden,
+        did,
+        cfg.node_id,
+        cfg.token,
+        _pusher.new_trace(),
+        capture_ts=capture_ts,
+        batch=batch,
+        trigger=trigger,
+    )
     reply = _pusher.push_evidence(cfg.backend, payload, headers, cfg.timeout)
     tag = f" [{reason}]" if reason else ""
-    _log(f"{did}: edge push ({len(payload)//1024} KB){tag} -> "
-         f"action={reply.get('action', '?')} species={reply.get('species', '?')}")
+    _log(
+        f"{did}: edge push ({len(payload) // 1024} KB){tag} -> "
+        f"action={reply.get('action', '?')} species={reply.get('species', '?')}"
+    )
     return reply
 
 
@@ -604,14 +692,16 @@ def _push_one(cfg, did, jpeg, max_w, max_h, jpeg_q, *, reason="", capture_ts=Non
 # primary->fallback path convention; best-effort everywhere (a missing/bad file just means
 # "due now", never a crash or an indefinitely suppressed capture).
 _DEFAULT_PUSH_STATE = "/var/lib/garden-protector/camera_push_state.json"
-_FALLBACK_PUSH_STATE = os.path.expanduser("~/.local/state/garden-protector/camera_push_state.json")
+_FALLBACK_PUSH_STATE = os.path.expanduser(
+    "~/.local/state/garden-protector/camera_push_state.json"
+)
 
 
 def _resolve_push_state_path():
     """First writable candidate for the push-schedule anchor (env override wins), or None
     if none is writable — in which case the schedule stays in-memory (pre-existing behavior)."""
     env = os.environ.get("GP_CAMERA_PUSH_STATE")
-    for path in ([env] if env else [_DEFAULT_PUSH_STATE, _FALLBACK_PUSH_STATE]):
+    for path in [env] if env else [_DEFAULT_PUSH_STATE, _FALLBACK_PUSH_STATE]:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if os.access(os.path.dirname(path), os.W_OK):
@@ -649,7 +739,18 @@ def _save_last_push(path, ts):
         pass
 
 
-def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=time.time, state_path=None):
+def _push_loop(
+    cfg,
+    buffers,
+    stop_evt,
+    *,
+    upload_quality=None,
+    pc=None,
+    clock=time.time,
+    state_path=None,
+    motion_scores=None,
+    motion_scores_lock=None,
+):
     """Push each camera's latest frame to the edge for classification/history. Reuses
     :mod:`camera_pusher`; verdict is logged, never acted on. The pushed frame is shrunk
     to the upload-quality preset first (the live LAN stream is untouched).
@@ -672,23 +773,28 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
     detection it escalates ONE marked frame to the edge (which becomes an alarm); the per-sample
     frames are never uploaded (a local pre-roll is kept on disk). This is layered ON TOP of the
     routine capture above, so a trigger camera still feeds History on its normal cadence."""
-    last_push = _load_last_push(state_path, clock())   # resume the cadence across restarts, don't reset it
-    night = False               # current day/night state (hysteresis-damped)
-    ref_gray = {}               # did -> last sampled grayscale frame (night-capture motion reference)
-    last_motion = {}            # did -> clock() of this camera's last night-capture motion upload
+    last_push = _load_last_push(
+        state_path, clock()
+    )  # resume the cadence across restarts, don't reset it
+    night = False  # current day/night state (hysteresis-damped)
+    ref_gray = {}  # did -> last sampled grayscale frame (night-capture motion reference)
+    last_motion = {}  # did -> clock() of this camera's last night-capture motion upload
     # Motion-trigger watcher state (per camera), distinct from the night-capture path above.
-    mt_bg = {}                  # did -> running-average background (float ndarray) of the ROI
-    mt_streak = {}              # did -> consecutive motion-sample count (the confirm debounce)
-    mt_warm = {}                # did -> remaining warmup samples before arming
-    mt_last_sample = {}         # did -> clock() of this camera's last motion sample (per-cadence)
-    mt_last_fire = {}           # did -> clock() of this camera's last escalation (cooldown)
-    mt_last_mean = {}           # did -> previous ROI mean luminance (brightness-jump rejection)
-    mt_preroll = {}             # did -> deque[(ts, jpeg)] recent samples, flushed locally on a fire
+    mt_bg = {}  # did -> running-average background (float ndarray) of the ROI
+    mt_streak = {}  # did -> consecutive motion-sample count (the confirm debounce)
+    mt_warm = {}  # did -> remaining warmup samples before arming
+    mt_last_sample = {}  # did -> clock() of this camera's last motion sample (per-cadence)
+    mt_last_fire = {}  # did -> clock() of this camera's last escalation (cooldown)
+    mt_last_mean = {}  # did -> previous ROI mean luminance (brightness-jump rejection)
+    mt_preroll = {}  # did -> deque[(ts, jpeg)] recent samples, flushed locally on a fire
     motion_dir = _resolve_motion_dir()
     while not stop_evt.is_set():
         interval, quality = cfg.interval, upload_quality
         daylight_only = False
-        night_mode, dark_below = _piconfig.DEFAULT_NIGHT_MODE, float(_piconfig.DEFAULT_DARK_BELOW)
+        night_mode, dark_below = (
+            _piconfig.DEFAULT_NIGHT_MODE,
+            float(_piconfig.DEFAULT_DARK_BELOW),
+        )
         if pc is not None:
             try:
                 s = pc.capture_settings()
@@ -717,9 +823,19 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
         # re-enable settles fresh instead of firing a spurious alarm against a pre-disable scene; it
         # also releases the per-camera ndarray/deque for removed cameras.
         for did in set(mt_bg) - set(motion_cfg):
-            for st in (mt_bg, mt_streak, mt_warm, mt_last_sample, mt_last_fire, mt_last_mean, mt_preroll):
+            for st in (
+                mt_bg,
+                mt_streak,
+                mt_warm,
+                mt_last_sample,
+                mt_last_fire,
+                mt_last_mean,
+                mt_preroll,
+            ):
                 st.pop(did, None)
-        if motion_cfg:  # sample at least as fast as the snappiest enabled motion cadence
+        if (
+            motion_cfg
+        ):  # sample at least as fast as the snappiest enabled motion cadence
             tick = min(tick, float(min(m["cadence_s"] for m in motion_cfg.values())))
             tick = max(0.5, tick)
 
@@ -727,16 +843,24 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
         # don't flap. Only measured when daylight-only is on (zero overhead when off).
         grays = {}
         if daylight_only:
-            grays = {did: _decode_gray_small(buf.latest()[0]) for did, buf in buffers.items()}
-            brts = [b for b in (_brightness(g) for g in grays.values()) if b is not None]
+            grays = {
+                did: _decode_gray_small(buf.latest()[0]) for did, buf in buffers.items()
+            }
+            brts = [
+                b for b in (_brightness(g) for g in grays.values()) if b is not None
+            ]
             if brts:  # only change state when we can actually measure the scene
                 bright = max(brts)
                 if night and bright >= dark_below + DARK_MARGIN:
                     night = False
-                    _log(f"daylight resumed (brightness {bright:.0f}) — routine capture on")
+                    _log(
+                        f"daylight resumed (brightness {bright:.0f}) — routine capture on"
+                    )
                 elif not night and bright < dark_below:
                     night = True
-                    _log(f"dark (brightness {bright:.0f}) — routine paused; night mode = {night_mode}")
+                    _log(
+                        f"dark (brightness {bright:.0f}) — routine paused; night mode = {night_mode}"
+                    )
         else:
             night = False
 
@@ -756,8 +880,16 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
                         continue
                     had_frame = True
                     try:
-                        _push_one(cfg, did, jpeg, max_w, max_h, jpeg_q,
-                                  capture_ts=batch_ts, batch=batch_id)
+                        _push_one(
+                            cfg,
+                            did,
+                            jpeg,
+                            max_w,
+                            max_h,
+                            jpeg_q,
+                            capture_ts=batch_ts,
+                            batch=batch_id,
+                        )
                     except Exception as e:  # noqa: BLE001
                         _log(f"{did}: edge push FAILED -> {e}")
                 # Advance the schedule only once a frame was actually available — a tick that
@@ -781,14 +913,24 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
                 cur = grays.get(did)
                 score = _motion_score(ref_gray.get(did), cur)
                 ref_gray[did] = cur
-                if score >= MOTION_AREA_FRAC and clock() - last_motion.get(did, 0.0) >= MOTION_COOLDOWN_S:
+                if (
+                    score >= MOTION_AREA_FRAC
+                    and clock() - last_motion.get(did, 0.0) >= MOTION_COOLDOWN_S
+                ):
                     try:
                         # Night motion is an independent per-camera detection, not a
                         # synchronized set, so it stays ungrouped (no batch) — but we still
                         # send the frame's real capture time for an accurate timeline stamp.
-                        _push_one(cfg, did, jpeg, max_w, max_h, jpeg_q,
-                                  reason=f"night-motion {score*100:.1f}%",
-                                  capture_ts=int(_ts) if _ts else None)
+                        _push_one(
+                            cfg,
+                            did,
+                            jpeg,
+                            max_w,
+                            max_h,
+                            jpeg_q,
+                            reason=f"night-motion {score * 100:.1f}%",
+                            capture_ts=int(_ts) if _ts else None,
+                        )
                         last_motion[did] = clock()
                     except Exception as e:  # noqa: BLE001
                         _log(f"{did}: motion push FAILED -> {e}")
@@ -804,13 +946,13 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
         now = clock()
         for did, m in motion_cfg.items():
             if now - mt_last_sample.get(did, 0.0) < m["cadence_s"]:
-                continue                              # not due for a sample yet (per-camera cadence)
+                continue  # not due for a sample yet (per-camera cadence)
             buf = buffers.get(did)
             if buf is None:
                 continue
             jpeg, _seq, _ts = buf.latest()
             cur_full = grays.get(did)
-            if cur_full is None:                      # decode if the daylight gate didn't already
+            if cur_full is None:  # decode if the daylight gate didn't already
                 cur_full = _decode_gray_small(jpeg)
             if not jpeg or cur_full is None:
                 continue
@@ -819,29 +961,49 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
             mean = _brightness(roi)
             prev_mean = mt_last_mean.get(did)
             mt_last_mean[did] = mean
-            light_jump = (prev_mean is not None and mean is not None
-                          and abs(mean - prev_mean) > MOTION_BRIGHTNESS_JUMP)
+            light_jump = (
+                prev_mean is not None
+                and mean is not None
+                and abs(mean - prev_mean) > MOTION_BRIGHTNESS_JUMP
+            )
             mt_preroll.setdefault(did, deque(maxlen=MOTION_PREROLL)).append((now, jpeg))
             score = _motion_vs_bg(mt_bg.get(did), roi)
+            if motion_scores is not None and motion_scores_lock is not None:
+                with motion_scores_lock:
+                    motion_scores[did] = {"score": float(score), "ts": now}
             # Fold this sample into the background; fast-adapt on a light jump so it re-settles.
-            mt_bg[did] = _blend_bg(mt_bg.get(did), roi, 0.5 if light_jump else MOTION_BG_ALPHA)
+            mt_bg[did] = _blend_bg(
+                mt_bg.get(did), roi, 0.5 if light_jump else MOTION_BG_ALPHA
+            )
             warm = mt_warm.get(did, MOTION_WARMUP_SAMPLES)
-            if warm > 0:                              # let the background settle before arming
+            if warm > 0:  # let the background settle before arming
                 mt_warm[did] = warm - 1
                 mt_streak[did] = 0
                 continue
             is_motion = (not light_jump) and score >= _area_threshold(m["sensitivity"])
             mt_streak[did] = mt_streak.get(did, 0) + 1 if is_motion else 0
-            if (mt_streak.get(did, 0) >= m["confirm_frames"]
-                    and now - mt_last_fire.get(did, 0.0) >= m["cooldown_s"]):
+            if (
+                mt_streak.get(did, 0) >= m["confirm_frames"]
+                and now - mt_last_fire.get(did, 0.0) >= m["cooldown_s"]
+            ):
                 reason = f"motion {score * 100:.1f}% x{m['confirm_frames']}"
                 try:
-                    _push_one(cfg, did, jpeg, max_w, max_h, jpeg_q,
-                              reason=reason, trigger=reason,
-                              capture_ts=int(_ts) if _ts else int(now))
+                    _push_one(
+                        cfg,
+                        did,
+                        jpeg,
+                        max_w,
+                        max_h,
+                        jpeg_q,
+                        reason=reason,
+                        trigger=reason,
+                        capture_ts=int(_ts) if _ts else int(now),
+                    )
                     mt_last_fire[did] = now
                     mt_streak[did] = 0
-                    _flush_motion_event(motion_dir, did, list(mt_preroll.get(did, ())), now)
+                    _flush_motion_event(
+                        motion_dir, did, list(mt_preroll.get(did, ())), now
+                    )
                 except Exception as e:  # noqa: BLE001
                     _log(f"{did}: motion-trigger push FAILED -> {e}")
 
@@ -854,6 +1016,7 @@ def _push_loop(cfg, buffers, stop_evt, *, upload_quality=None, pc=None, clock=ti
 # Local HTTP server — MJPEG stream + snapshot + healthz (Pi-local; portal proxies).
 # ---------------------------------------------------------------------------
 
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -863,6 +1026,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _device(self):
         q = self.path.split("?", 1)[1] if "?" in self.path else ""
         from urllib.parse import parse_qs
+
         return (parse_qs(q).get("device") or [""])[0].strip()
 
     def do_GET(self):
@@ -873,6 +1037,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._snapshot()
         elif route == "/stream":
             self._stream()
+        elif route == "/motion_score":
+            self._motion_score()
         else:
             self.send_error(404, "not found")
 
@@ -897,6 +1063,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(jpeg)
 
+    def _motion_score(self):
+        entry = self.server.motion_scores.get(self._device())
+        if entry is None:
+            self.send_error(404, "no motion score yet")
+            return
+        body = json.dumps(entry).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _stream(self):
         buf = self.server.buffers.get(self._device())
         if not buf:
@@ -907,8 +1085,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Age", "0")
         self.send_header("Cache-Control", "no-store, private")
         self.send_header("Pragma", "no-cache")
-        self.send_header("Content-Type",
-                         f"multipart/x-mixed-replace; boundary={boundary}")
+        self.send_header(
+            "Content-Type", f"multipart/x-mixed-replace; boundary={boundary}"
+        )
         self.end_headers()
         # Tell this camera a viewer is watching -> it captures at full fps until we leave.
         control = self.server.controls.get(self._device())
@@ -923,8 +1102,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if jpeg is None or seq == last_seq:
                     continue
                 last_seq = seq
-                head = (f"--{boundary}\r\nContent-Type: image/jpeg\r\n"
-                        f"Content-Length: {len(jpeg)}\r\n\r\n").encode()
+                head = (
+                    f"--{boundary}\r\nContent-Type: image/jpeg\r\n"
+                    f"Content-Length: {len(jpeg)}\r\n\r\n"
+                ).encode()
                 self.wfile.write(head)
                 self.wfile.write(jpeg)
                 self.wfile.write(b"\r\n")
@@ -935,17 +1116,20 @@ class _Handler(BaseHTTPRequestHandler):
             pass  # viewer navigated away — normal
         finally:
             if control:
-                control.remove_viewer()   # last viewer gone -> drop back to idle fps
+                control.remove_viewer()  # last viewer gone -> drop back to idle fps
 
 
-def serve(listen, buffers, stop_evt, *, stream_fps=10, controls=None):
+def serve(
+    listen, buffers, stop_evt, *, stream_fps=10, controls=None, motion_scores=None
+):
     host, _, port = listen.partition(":")
     httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port or 8090)), _Handler)
     httpd.daemon_threads = True
     httpd.buffers = buffers
     httpd.stop_evt = stop_evt
     httpd.stream_fps = stream_fps
-    httpd.controls = controls or {}   # per-device CaptureControl for viewer-gated fps
+    httpd.controls = controls or {}  # per-device CaptureControl for viewer-gated fps
+    httpd.motion_scores = motion_scores if motion_scores is not None else {}
     t = threading.Thread(target=httpd.serve_forever, name="camd-http", daemon=True)
     t.start()
     return httpd
@@ -954,6 +1138,7 @@ def serve(listen, buffers, stop_evt, *, stream_fps=10, controls=None):
 # ---------------------------------------------------------------------------
 # Auto-config — read garden/token/backend + the camera list from configs/.
 # ---------------------------------------------------------------------------
+
 
 def load_registry_mirror(configs_dir):
     """Load the authoritative local registry mirror (``configs/*-registry.json``).
@@ -976,7 +1161,9 @@ def auto_config(configs_dir):
     backend = env.get("GP_BACKEND", "").rstrip("/")
     token = env.get("GP_GARDEN_TOKEN") or (pc.get_secret("garden_token") or "")
     node = env.get("GP_NODE_ID") or socket.gethostname() or "pi-01"
-    cameras = discover_cameras(load_registry_mirror(configs_dir), garden) if garden else []
+    cameras = (
+        discover_cameras(load_registry_mirror(configs_dir), garden) if garden else []
+    )
     return garden, backend, token, node, cameras
 
 
@@ -984,8 +1171,20 @@ def auto_config(configs_dir):
 # Orchestration + CLI.
 # ---------------------------------------------------------------------------
 
-def run(cfg, cameras, *, listen, width, height, capture_fps, stream_fps,
-        idle_fps=2, upload_quality=None, pc=None):
+
+def run(
+    cfg,
+    cameras,
+    *,
+    listen,
+    width,
+    height,
+    capture_fps,
+    stream_fps,
+    idle_fps=2,
+    upload_quality=None,
+    pc=None,
+):
     """Start a capture thread per camera + one HTTP server + the edge-push loop.
     Blocks until SIGINT. ``cameras`` is ``[(device_id, source)]``. ``upload_quality``
     is the initial photo-quality preset; ``pc`` (a PiConfig) lets the push loop hot-read
@@ -994,11 +1193,15 @@ def run(cfg, cameras, *, listen, width, height, capture_fps, stream_fps,
     stop_evt = threading.Event()
     buffers = {}
     controls = {}
+    motion_scores = {}
+    motion_scores_lock = threading.Lock()
     threads = []
     live_fps = max(capture_fps, stream_fps)
     for did, source in cameras:
         try:
-            make_stream(source, width=width, height=height, fps=capture_fps)  # validate source
+            make_stream(
+                source, width=width, height=height, fps=capture_fps
+            )  # validate source
         except ValueError as e:
             _log(f"{did}: skipped -> {e}")
             continue
@@ -1007,32 +1210,66 @@ def run(cfg, cameras, *, listen, width, height, capture_fps, stream_fps,
         control = CaptureControl(idle_fps=idle_fps, live_fps=live_fps)
         controls[did] = control
         # Bind `source` per-iteration; build a fresh source at whatever fps the loop wants.
-        make = (lambda src: (lambda fps: make_stream(src, width=width, height=height, fps=fps)))(source)
-        t = threading.Thread(target=_capture_loop, args=(did, make, control, buf, stop_evt),
-                             name=f"cap-{did}", daemon=True)
+        make = (
+            lambda src: (
+                lambda fps: make_stream(src, width=width, height=height, fps=fps)
+            )
+        )(source)
+        t = threading.Thread(
+            target=_capture_loop,
+            args=(did, make, control, buf, stop_evt),
+            name=f"cap-{did}",
+            daemon=True,
+        )
         t.start()
         threads.append(t)
 
     if not buffers:
-        _log("no cameras to capture — idling (add a camera in the portal, then "
-             "restart). Serving /healthz only.")
+        _log(
+            "no cameras to capture — idling (add a camera in the portal, then "
+            "restart). Serving /healthz only."
+        )
 
-    serve(listen, buffers, stop_evt, stream_fps=stream_fps, controls=controls)
-    _log(f"MJPEG server on http://{listen} (devices: {', '.join(buffers) or 'none'}); "
-         f"capture idle={idle_fps}fps, live={live_fps}fps (full rate only while watching)")
+    serve(
+        listen,
+        buffers,
+        stop_evt,
+        stream_fps=stream_fps,
+        controls=controls,
+        motion_scores=motion_scores,
+    )
+    _log(
+        f"MJPEG server on http://{listen} (devices: {', '.join(buffers) or 'none'}); "
+        f"capture idle={idle_fps}fps, live={live_fps}fps (full rate only while watching)"
+    )
 
     push_thread = None
     if buffers and cfg.token and cfg.backend:
         state_path = _resolve_push_state_path()
         push_thread = threading.Thread(
-            target=_push_loop, args=(cfg, buffers, stop_evt),
-            kwargs={"upload_quality": upload_quality, "pc": pc, "state_path": state_path},
-            name="camd-push", daemon=True)
+            target=_push_loop,
+            args=(cfg, buffers, stop_evt),
+            kwargs={
+                "upload_quality": upload_quality,
+                "pc": pc,
+                "state_path": state_path,
+                "motion_scores": motion_scores,
+                "motion_scores_lock": motion_scores_lock,
+            },
+            name="camd-push",
+            daemon=True,
+        )
         push_thread.start()
         live = " (live-reloads on change)" if pc is not None else ""
-        anchor = f"; schedule anchored at {state_path}" if state_path else "; schedule in-memory (no writable state path)"
-        _log(f"edge push every {cfg.interval}s at {upload_quality or _piconfig.DEFAULT_QUALITY} "
-             f"quality{live} -> {cfg.backend} (garden={cfg.garden}){anchor}")
+        anchor = (
+            f"; schedule anchored at {state_path}"
+            if state_path
+            else "; schedule in-memory (no writable state path)"
+        )
+        _log(
+            f"edge push every {cfg.interval}s at {upload_quality or _piconfig.DEFAULT_QUALITY} "
+            f"quality{live} -> {cfg.backend} (garden={cfg.garden}){anchor}"
+        )
     else:
         _log("edge push DISABLED (no token/backend or no cameras) — live stream only")
 
@@ -1046,33 +1283,75 @@ def run(cfg, cameras, *, listen, width, height, capture_fps, stream_fps,
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Single-owner Pi camera daemon: live MJPEG + edge push.")
-    ap.add_argument("--auto", action="store_true",
-                    help="Self-configure garden/token/backend + cameras from configs/")
-    ap.add_argument("--configs-dir", default=os.environ.get("GP_CONFIGS_DIR", "configs"),
-                    help="Where pi-garden.json / secrets.json / *-registry.json live")
-    ap.add_argument("--backend", default=os.environ.get("GP_BACKEND", "http://localhost:7878"))
+    ap = argparse.ArgumentParser(
+        description="Single-owner Pi camera daemon: live MJPEG + edge push."
+    )
+    ap.add_argument(
+        "--auto",
+        action="store_true",
+        help="Self-configure garden/token/backend + cameras from configs/",
+    )
+    ap.add_argument(
+        "--configs-dir",
+        default=os.environ.get("GP_CONFIGS_DIR", "configs"),
+        help="Where pi-garden.json / secrets.json / *-registry.json live",
+    )
+    ap.add_argument(
+        "--backend", default=os.environ.get("GP_BACKEND", "http://localhost:7878")
+    )
     ap.add_argument("--garden", default=os.environ.get("GP_GARDEN_ID", "default"))
     ap.add_argument("--token", default=os.environ.get("GP_GARDEN_TOKEN", ""))
-    ap.add_argument("--node-id", default=os.environ.get("GP_NODE_ID", socket.gethostname() or "pi-01"))
-    ap.add_argument("--camera", action="append", default=[], metavar="DEVICE_ID=SOURCE",
-                    help="Repeatable (ignored with --auto). SOURCE = ribbon | usb[:/dev/videoN] | mock[:/path]")
-    ap.add_argument("--listen", default=os.environ.get("GP_CAMD_LISTEN", "127.0.0.1:8090"))
-    ap.add_argument("--interval", type=float, default=None,
-                    help="Seconds between edge pushes per camera. With --auto the saved "
-                         "portal setting governs (hot-reloaded); this is only the initial "
-                         "value / the cadence for the explicit --camera dev path "
-                         f"(default {_piconfig.DEFAULT_INTERVAL_S}s).")
+    ap.add_argument(
+        "--node-id",
+        default=os.environ.get("GP_NODE_ID", socket.gethostname() or "pi-01"),
+    )
+    ap.add_argument(
+        "--camera",
+        action="append",
+        default=[],
+        metavar="DEVICE_ID=SOURCE",
+        help="Repeatable (ignored with --auto). SOURCE = ribbon | usb[:/dev/videoN] | mock[:/path]",
+    )
+    ap.add_argument(
+        "--listen", default=os.environ.get("GP_CAMD_LISTEN", "127.0.0.1:8090")
+    )
+    ap.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="Seconds between edge pushes per camera. With --auto the saved "
+        "portal setting governs (hot-reloaded); this is only the initial "
+        "value / the cadence for the explicit --camera dev path "
+        f"(default {_piconfig.DEFAULT_INTERVAL_S}s).",
+    )
     ap.add_argument("--timeout", type=float, default=30.0, help="Edge POST timeout (s)")
-    ap.add_argument("--capture-fps", type=int, default=10, help="Camera capture frame rate WHILE a viewer watches the live feed")
-    ap.add_argument("--idle-fps", type=int, default=2,
-                    help="Capture frame rate when nobody's watching the live feed (still feeds "
-                         "cloud snapshots + night motion). Lower = less CPU. Default 2.")
-    ap.add_argument("--stream-fps", type=int, default=10, help="Max MJPEG frame rate served to viewers")
+    ap.add_argument(
+        "--capture-fps",
+        type=int,
+        default=10,
+        help="Camera capture frame rate WHILE a viewer watches the live feed",
+    )
+    ap.add_argument(
+        "--idle-fps",
+        type=int,
+        default=2,
+        help="Capture frame rate when nobody's watching the live feed (still feeds "
+        "cloud snapshots + night motion). Lower = less CPU. Default 2.",
+    )
+    ap.add_argument(
+        "--stream-fps",
+        type=int,
+        default=10,
+        help="Max MJPEG frame rate served to viewers",
+    )
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--quality", choices=sorted(_piconfig.QUALITY_PRESETS), default=None,
-                    help="Cloud-upload photo-quality preset (overrides the saved setting)")
+    ap.add_argument(
+        "--quality",
+        choices=sorted(_piconfig.QUALITY_PRESETS),
+        default=None,
+        help="Cloud-upload photo-quality preset (overrides the saved setting)",
+    )
     args = ap.parse_args(argv)
 
     # Cloud-upload cadence + photo quality are user settings the portal writes to
@@ -1085,33 +1364,59 @@ def main(argv=None):
     if args.auto:
         garden, backend, token, node, cameras = auto_config(args.configs_dir)
         if not cameras:
-            _log(f"--auto: no cameras registered for garden {garden!r} in "
-                 f"{args.configs_dir} (or Pi not provisioned). Idling.")
-        pc = _piconfig.PiConfig(args.configs_dir)   # hot-read cadence/quality on change
+            _log(
+                f"--auto: no cameras registered for garden {garden!r} in "
+                f"{args.configs_dir} (or Pi not provisioned). Idling."
+            )
+        pc = _piconfig.PiConfig(args.configs_dir)  # hot-read cadence/quality on change
         cap = pc.capture_settings()
         if interval is None:
             interval = float(cap["interval_s"])
         if upload_quality is None:
             upload_quality = cap["quality"]
     else:
-        garden, backend, token, node = args.garden, args.backend, args.token, args.node_id
+        garden, backend, token, node = (
+            args.garden,
+            args.backend,
+            args.token,
+            args.node_id,
+        )
         try:
             cameras = [_pusher.parse_camera_arg(c) for c in args.camera]
         except ValueError as e:
             ap.error(str(e))
         if not cameras:
-            ap.error("at least one --camera DEVICE_ID=SOURCE is required (or use --auto)")
+            ap.error(
+                "at least one --camera DEVICE_ID=SOURCE is required (or use --auto)"
+            )
         if interval is None:
             interval = float(_piconfig.DEFAULT_INTERVAL_S)
 
-    cfg = _pusher.PusherConfig(backend=backend, garden=garden, node_id=node,
-                               token=token, interval=interval, timeout=args.timeout)
+    cfg = _pusher.PusherConfig(
+        backend=backend,
+        garden=garden,
+        node_id=node,
+        token=token,
+        interval=interval,
+        timeout=args.timeout,
+    )
     auth = "with token" if token else "tokenless"
-    _log(f"start: garden={garden} edge={backend} ({auth}); "
-         f"{len(cameras)} camera(s): {', '.join(d for d, _ in cameras) or 'none'}")
-    run(cfg, cameras, listen=args.listen, width=args.width, height=args.height,
-        capture_fps=args.capture_fps, stream_fps=args.stream_fps, idle_fps=args.idle_fps,
-        upload_quality=upload_quality, pc=pc)
+    _log(
+        f"start: garden={garden} edge={backend} ({auth}); "
+        f"{len(cameras)} camera(s): {', '.join(d for d, _ in cameras) or 'none'}"
+    )
+    run(
+        cfg,
+        cameras,
+        listen=args.listen,
+        width=args.width,
+        height=args.height,
+        capture_fps=args.capture_fps,
+        stream_fps=args.stream_fps,
+        idle_fps=args.idle_fps,
+        upload_quality=upload_quality,
+        pc=pc,
+    )
     return 0
 
 
