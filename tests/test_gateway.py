@@ -5,6 +5,7 @@ resolve_motion / rain_active / node_is_down / irrigation window) is exhaustively
 covered, then handle_motion is driven against a stub edge to prove the wiring
 (local veto short-circuits the edge; an edge error fails closed).
 """
+
 import base64
 import io
 import json
@@ -16,60 +17,100 @@ from hardware import gateway as gw
 
 # --- local_precheck: order of authority + all withhold reasons -------------
 
+
 def test_local_precheck_proceeds_when_clear():
-    assert gw.local_precheck(armed=True, override_stop=False, maintenance=False,
-                             irrigation=False, rain_active=False) is None
+    assert (
+        gw.local_precheck(
+            armed=True,
+            override_stop=False,
+            auto_disarm_active=False,
+            maintenance=False,
+            irrigation=False,
+            rain_active=False,
+        )
+        is None
+    )
 
 
 def test_local_precheck_order_of_authority():
     # disarmed outranks everything
-    assert gw.local_precheck(False, True, True, True, True) == "disarmed"
-    # stop outranks maintenance/irrigation/rain
-    assert gw.local_precheck(True, True, True, True, True) == "stop"
+    assert gw.local_precheck(False, True, True, True, True, True) == "disarmed"
+    # stop outranks auto_disarm/maintenance/irrigation/rain
+    assert gw.local_precheck(True, True, True, True, True, True) == "stop"
+    # auto_disarm outranks maintenance/irrigation/rain
+    assert gw.local_precheck(True, False, True, True, True, True) == "auto_disarm"
     # maintenance outranks irrigation/rain
-    assert gw.local_precheck(True, False, True, True, True) == "maintenance"
+    assert gw.local_precheck(True, False, False, True, True, True) == "maintenance"
     # irrigation outranks rain
-    assert gw.local_precheck(True, False, False, True, True) == "irrigation"
+    assert gw.local_precheck(True, False, False, False, True, True) == "irrigation"
     # rain is the last local veto
-    assert gw.local_precheck(True, False, False, False, True) == "rain"
+    assert gw.local_precheck(True, False, False, False, False, True) == "rain"
 
 
 # --- resolve_motion: the final spray decision is fail-closed ---------------
 
+
 def test_resolve_motion_local_veto_never_sprays():
-    assert gw.resolve_motion("maintenance", True, "mitigate", None, 3) == {
-        "spray": False, "reason": "maintenance"}
+    assert gw.resolve_motion("maintenance", None, True, "mitigate", None, 3) == {
+        "spray": False,
+        "reason": "maintenance",
+    }
+
+
+def test_resolve_motion_motion_veto_never_sprays_or_hits_edge():
+    assert gw.resolve_motion(None, "video_sensitivity", True, "mitigate", None, 3) == {
+        "spray": False,
+        "reason": "video_sensitivity",
+    }
 
 
 def test_resolve_motion_edge_unreachable_fails_closed():
-    assert gw.resolve_motion(None, False, "none", None, 3) == {
-        "spray": False, "reason": "edge_unreachable"}
+    assert gw.resolve_motion(None, None, False, "none", None, 3) == {
+        "spray": False,
+        "reason": "edge_unreachable",
+    }
 
 
 def test_resolve_motion_mitigate_sprays_requested_seconds():
-    assert gw.resolve_motion(None, True, "mitigate", None, 3) == {"spray": True, "seconds": 3}
+    assert gw.resolve_motion(None, None, True, "mitigate", None, 3) == {
+        "spray": True,
+        "seconds": 3,
+    }
 
 
 def test_resolve_motion_none_surfaces_edge_reason():
-    assert gw.resolve_motion(None, True, "none", "human", 3) == {"spray": False, "reason": "human"}
+    assert gw.resolve_motion(None, None, True, "none", "human", 3) == {
+        "spray": False,
+        "reason": "human",
+    }
     # no explicit reason -> generic veto
-    assert gw.resolve_motion(None, True, "none", None, 3) == {"spray": False, "reason": "veto"}
+    assert gw.resolve_motion(None, None, True, "none", None, 3) == {
+        "spray": False,
+        "reason": "veto",
+    }
 
 
 # --- rain_active freshness ------------------------------------------------
+
 
 def test_rain_active_only_fresh_and_raining():
     now = 1_000_000
     assert gw.rain_active({"raining": True, "last_local_ms": now - 5_000}, now) is True
     assert gw.rain_active({"raining": False, "last_local_ms": now}, now) is False
-    stale = {"raining": True, "last_local_ms": now - (gw.RAIN_TELEMETRY_FRESH_SECS + 5) * 1000}
+    stale = {
+        "raining": True,
+        "last_local_ms": now - (gw.RAIN_TELEMETRY_FRESH_SECS + 5) * 1000,
+    }
     assert gw.rain_active(stale, now) is False
     assert gw.rain_active({"raining": True}, now) is False  # no receipt stamp
     assert gw.rain_active({}, now) is False
-    assert gw.rain_active({"raining": True, "last_local_ms": now + 5000}, now) is True  # skew
+    assert (
+        gw.rain_active({"raining": True, "last_local_ms": now + 5000}, now) is True
+    )  # skew
 
 
 # --- node liveness --------------------------------------------------------
+
 
 def test_node_is_down():
     now = 1_000_000
@@ -80,6 +121,7 @@ def test_node_is_down():
 
 
 # --- irrigation window ----------------------------------------------------
+
 
 def test_in_irrigation_window_simple_and_wrap():
     # 06:00-06:30 window
@@ -100,6 +142,7 @@ def test_minutes_of_day_with_offset():
 
 # --- GatewayState ---------------------------------------------------------
 
+
 def test_state_fold_and_operating_params():
     st = gw.GatewayState(interval_s=300)
     st.set_arm_state(True, False)
@@ -119,9 +162,37 @@ def test_state_motion_inputs_uses_irrigation_and_rain():
     assert inp["armed"] is True
     assert inp["irrigation"] is True
     assert inp["rain_active"] is True
+    assert inp["auto_disarm_active"] is False
+    assert inp["motion_sensitivity"] == 0.3
+
+
+def test_state_motion_inputs_rain_suppression_disabled_ignores_rain():
+    st = gw.GatewayState()
+    st.set_arm_state(True, False)
+    st.set_settings(
+        motion_sensitivity=0.3,
+        human_auto_disarm_minutes=10,
+        rain_suppression_enabled=False,
+        auto_disarm_until=0,
+    )
+    st.fold_telemetry({"raining": True}, 1_000_000)
+    assert st.motion_inputs(1_000_000)["rain_active"] is False
+
+
+def test_state_motion_inputs_auto_disarm_active_before_expiry():
+    st = gw.GatewayState()
+    st.set_settings(
+        motion_sensitivity=0.3,
+        human_auto_disarm_minutes=10,
+        rain_suppression_enabled=True,
+        auto_disarm_until=2_000_000,
+    )
+    assert st.motion_inputs(1_000_000)["auto_disarm_active"] is True
+    assert st.motion_inputs(2_000_001)["auto_disarm_active"] is False
 
 
 # --- handle_motion wiring (stub edge) -------------------------------------
+
 
 class _StubEdge:
     node_id = "node-1"
@@ -208,12 +279,35 @@ def test_handle_motion_human_veto_from_edge():
 
 # --- arm-state sync + node-down alert -------------------------------------
 
+
 def test_sync_once_pulls_arm_state_from_edge():
     edge = _StubEdge()  # get_state -> armed True, override False
     g, st = _gateway(edge)
     assert st.snapshot()["armed"] is False  # starts fail-closed
     assert g.sync_once() is True
     assert st.snapshot()["armed"] is True
+
+
+def test_sync_once_pulls_new_settings_from_edge():
+    class _StubEdgeWithSettings(_StubEdge):
+        def get_state(self, trace_id):
+            return {
+                "armed": True,
+                "override_stop": False,
+                "motion_sensitivity": 0.6,
+                "human_auto_disarm_minutes": 15,
+                "rain_suppression_enabled": False,
+                "auto_disarm_until": 123456,
+            }
+
+    edge = _StubEdgeWithSettings()
+    g, st = _gateway(edge)
+    assert g.sync_once() is True
+    inp = st.motion_inputs(0)
+    assert inp["motion_sensitivity"] == 0.6
+    assert inp["rain_active"] is False  # suppression disabled short-circuits it
+    assert st.human_auto_disarm_minutes == 15
+    assert st.auto_disarm_until == 123456
 
 
 class _CapturingAlerter(gw.Alerter):
@@ -231,7 +325,9 @@ def test_node_down_alert_fires_once_on_transition():
     alerter = _CapturingAlerter()
     g = gw.Gateway(st, edge, alerter)
     # Simulate a node that was online then went silent long ago.
-    st.fold_telemetry({"raining": False}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 10) * 1000)
+    st.fold_telemetry(
+        {"raining": False}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 10) * 1000
+    )
     assert g.check_liveness_once() is True
     assert len(alerter.fired) == 1, "alert fires on ONLINE->DOWN"
     # The edge is also notified (best-effort) so it can SMS — exactly once per transition.
@@ -242,12 +338,15 @@ def test_node_down_alert_fires_once_on_transition():
     # A fresh beat brings it back online; a later silence re-alerts.
     st.fold_telemetry({"raining": False}, gw.now_ms())
     assert g.check_liveness_once() is False
-    st.fold_telemetry({"raining": False}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 10) * 1000)
+    st.fold_telemetry(
+        {"raining": False}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 10) * 1000
+    )
     assert g.check_liveness_once() is True
     assert len(alerter.fired) == 2
 
 
 # --- _apply_pi_config: provisioned pi_config overrides a stale .env ----------
+
 
 def test_apply_pi_config_overrides_stale_env(tmp_path):
     """When provisioned, configs/ (pi-garden.json + secrets.json) is the source of
@@ -259,20 +358,27 @@ def test_apply_pi_config_overrides_stale_env(tmp_path):
     configs = tmp_path / "configs"
     configs.mkdir()
     pc = pi_config.PiConfig(str(configs))
-    pc.save_partial({
-        "provisioned": True,
-        "node_id": "pi-01",
-        "garden": {"garden_id": "real-garden"},
-        "fastly": {"backend_url": "https://real-edge.example/"},
-    })
+    pc.save_partial(
+        {
+            "provisioned": True,
+            "node_id": "pi-01",
+            "garden": {"garden_id": "real-garden"},
+            "fastly": {"backend_url": "https://real-edge.example/"},
+        }
+    )
     pc.set_secret("garden_token", "real-tok")
 
     # args as if parsed with a STALE .env (old edge + default garden)
-    args = SimpleNamespace(edge="https://old-step3.example", garden_id="default",
-                           device_id="default", node_id="default", garden_token="stale-tok",
-                           configs_dir=str(configs))
+    args = SimpleNamespace(
+        edge="https://old-step3.example",
+        garden_id="default",
+        device_id="default",
+        node_id="default",
+        garden_token="stale-tok",
+        configs_dir=str(configs),
+    )
     gw._apply_pi_config(args)
-    assert args.edge == "https://real-edge.example"   # slash stripped
+    assert args.edge == "https://real-edge.example"  # slash stripped
     assert args.garden_id == "real-garden"
     assert args.node_id == "pi-01"
     assert args.garden_token == "real-tok"
@@ -280,10 +386,16 @@ def test_apply_pi_config_overrides_stale_env(tmp_path):
 
 def test_apply_pi_config_noop_when_unprovisioned(tmp_path):
     from types import SimpleNamespace
-    args = SimpleNamespace(edge="http://localhost:7878", garden_id="default",
-                           device_id="default", node_id="default", garden_token="",
-                           configs_dir=str(tmp_path / "configs"))
-    gw._apply_pi_config(args)            # no configs dir -> no change, no raise
+
+    args = SimpleNamespace(
+        edge="http://localhost:7878",
+        garden_id="default",
+        device_id="default",
+        node_id="default",
+        garden_token="",
+        configs_dir=str(tmp_path / "configs"),
+    )
+    gw._apply_pi_config(args)  # no configs dir -> no change, no raise
     assert args.edge == "http://localhost:7878"
     assert args.garden_id == "default"
 
@@ -294,11 +406,17 @@ def test_apply_pi_config_noop_when_unprovisioned(tmp_path):
 # edge headers must use those constants by reference (not re-typed literals), so a
 # `make gen` rename can't silently diverge the gateway from the edge.
 
+
 def test_edge_client_headers_use_generated_header_consts():
     from provision import contract_gen as cg
 
-    edge = gw.EdgeClient("http://edge", garden_id="backyard", device_id="pi-01",
-                         node_id="node-a", token="s3cr3t")
+    edge = gw.EdgeClient(
+        "http://edge",
+        garden_id="backyard",
+        device_id="pi-01",
+        node_id="node-a",
+        token="s3cr3t",
+    )
     h = edge._headers("deadbeefdeadbeef", {"Content-Type": "image/jpeg"})
 
     assert h[cg.HEADER_TRACE_ID] == "deadbeefdeadbeef"
@@ -310,14 +428,18 @@ def test_edge_client_headers_use_generated_header_consts():
     # constants plus the caller's `extra` — no stray hand-typed key on the contract.
     assert set(h) == {
         "Content-Type",
-        cg.HEADER_TRACE_ID, cg.HEADER_GARDEN_ID, cg.HEADER_DEVICE_ID,
-        cg.HEADER_NODE_ID, cg.HEADER_AUTH,
+        cg.HEADER_TRACE_ID,
+        cg.HEADER_GARDEN_ID,
+        cg.HEADER_DEVICE_ID,
+        cg.HEADER_NODE_ID,
+        cg.HEADER_AUTH,
     }
 
 
 def test_edge_client_headers_omit_auth_when_tokenless():
     # An empty token => no X-Garden-Auth header (don't transmit an empty credential).
     from provision import contract_gen as cg
+
     edge = gw.EdgeClient("http://edge")  # default tokenless garden
     assert cg.HEADER_AUTH not in edge._headers("tr")
 
@@ -329,8 +451,10 @@ def test_edge_client_headers_omit_auth_when_tokenless():
 # over-allocate. We drive the real BaseHTTPRequestHandler subclass with stubbed
 # rfile/wfile (no socket), exactly as the http.server contract allows.
 
+
 class _FakeHeaders:
     """Minimal stand-in for the handler's parsed headers (only .get is used)."""
+
     def __init__(self, mapping):
         self._m = mapping
 

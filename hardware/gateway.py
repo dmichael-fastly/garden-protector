@@ -32,6 +32,7 @@ Design rules carried from the rest of the codebase:
 
 Stdlib + `requests` only (matches hardware/camera_view.py's http.server pattern).
 """
+
 import argparse
 import base64
 import json
@@ -106,19 +107,25 @@ def now_ms() -> int:
 # unit-tested. The HTTP handlers below are a thin shell over these.
 # ---------------------------------------------------------------------------
 
+
 # Schedule / environment veto reasons, in order of authority (highest first). A
 # match here means the gateway can answer the node WITHOUT an edge round-trip.
-def local_precheck(armed, override_stop, maintenance, irrigation, rain_active):
+def local_precheck(
+    armed, override_stop, auto_disarm_active, maintenance, irrigation, rain_active
+):
     """Local, pre-edge veto. Returns a reason string to withhold the spray, or
     ``None`` to proceed to the edge classification.
 
-    Order encodes authority: an emergency STOP outranks a maintenance mute, which
-    outranks the irrigation window, which outranks rain. All of these are *safe*
-    withholds — none can ever turn a spray on."""
+    Order encodes authority: an emergency STOP outranks the human-triggered
+    auto-disarm window, which outranks a maintenance mute, which outranks the
+    irrigation window, which outranks rain. All of these are *safe* withholds —
+    none can ever turn a spray on."""
     if not armed:
         return "disarmed"
     if override_stop:
         return "stop"
+    if auto_disarm_active:
+        return "auto_disarm"
     if maintenance:
         return "maintenance"
     if irrigation:
@@ -128,17 +135,28 @@ def local_precheck(armed, override_stop, maintenance, irrigation, rain_active):
     return None
 
 
-def resolve_motion(precheck_reason, edge_ok, edge_action, edge_reason, spray_seconds):
+def resolve_motion(
+    precheck_reason,
+    motion_veto_reason,
+    edge_ok,
+    edge_action,
+    edge_reason,
+    spray_seconds,
+):
     """Final spray decision for a /motion incident. FAIL-CLOSED by construction:
     every non-``mitigate`` branch returns ``spray:false``.
 
-    * ``precheck_reason`` set       -> withheld locally (never hit the edge).
+    * ``precheck_reason`` set       -> withheld locally (never hit camd or the edge).
+    * ``motion_veto_reason`` set    -> withheld by the local camera-motion check
+      (never hit the edge) — camd unreachable or the score is below sensitivity.
     * ``edge_ok`` false             -> edge timed out / errored -> stand down.
     * edge ``action == "mitigate"`` -> spray (node still caps the seconds).
     * edge ``action == "none"``     -> withheld; surface the edge's reason
       (e.g. "rain"/"human") or a generic "veto"."""
     if precheck_reason is not None:
         return {"spray": False, "reason": precheck_reason}
+    if motion_veto_reason is not None:
+        return {"spray": False, "reason": motion_veto_reason}
     if not edge_ok:
         return {"spray": False, "reason": "edge_unreachable"}
     if edge_action == "mitigate":
@@ -197,12 +215,19 @@ def minutes_of_day(epoch_secs, tz_offset_minutes=0):
 # pure core above reads snapshots of it.
 # ---------------------------------------------------------------------------
 
+
 class GatewayState:
     """Thread-safe holder for the gateway's operating view: arm-state synced from
     the edge, the local maintenance mute, and the latest node telemetry/liveness."""
 
-    def __init__(self, *, spray_seconds=DEFAULT_SPRAY_SECONDS, interval_s=DEFAULT_INTERVAL_S,
-                 irrigation_windows=None, tz_offset_minutes=0):
+    def __init__(
+        self,
+        *,
+        spray_seconds=DEFAULT_SPRAY_SECONDS,
+        interval_s=DEFAULT_INTERVAL_S,
+        irrigation_windows=None,
+        tz_offset_minutes=0,
+    ):
         self._lock = threading.Lock()
         # Synced from the edge GET /api/state (authoritative arm/override). Start
         # fail-closed (disarmed) until the first successful sync.
@@ -220,6 +245,12 @@ class GatewayState:
         self.interval_s = interval_s
         self.irrigation_windows = irrigation_windows or []
         self.tz_offset_minutes = tz_offset_minutes
+        # Rules-engine settings, synced from the edge (Gateway-Edge Hybrid Rules
+        # Engine). Safe defaults until the first successful sync.
+        self.motion_sensitivity = 0.3
+        self.human_auto_disarm_minutes = 10
+        self.rain_suppression_enabled = True
+        self.auto_disarm_until = 0
         # Counters for the debug surface.
         self.motions = 0
         self.sprays = 0
@@ -236,9 +267,17 @@ class GatewayState:
                 "last_seen_ms": self.last_seen_ms,
                 "latest_telemetry": dict(self.latest_telemetry),
                 "interval_s": self.interval_s,
+                "settings": {
+                    "motion_sensitivity": self.motion_sensitivity,
+                    "human_auto_disarm_minutes": self.human_auto_disarm_minutes,
+                    "rain_suppression_enabled": self.rain_suppression_enabled,
+                    "auto_disarm_until": self.auto_disarm_until,
+                },
                 "counters": {
-                    "motions": self.motions, "sprays": self.sprays,
-                    "frames": self.frames, "heartbeats": self.heartbeats,
+                    "motions": self.motions,
+                    "sprays": self.sprays,
+                    "frames": self.frames,
+                    "heartbeats": self.heartbeats,
                 },
             }
 
@@ -250,6 +289,19 @@ class GatewayState:
     def set_maintenance(self, on):
         with self._lock:
             self.maintenance = bool(on)
+
+    def set_settings(
+        self,
+        motion_sensitivity,
+        human_auto_disarm_minutes,
+        rain_suppression_enabled,
+        auto_disarm_until,
+    ):
+        with self._lock:
+            self.motion_sensitivity = float(motion_sensitivity)
+            self.human_auto_disarm_minutes = int(human_auto_disarm_minutes)
+            self.rain_suppression_enabled = bool(rain_suppression_enabled)
+            self.auto_disarm_until = int(auto_disarm_until)
 
     def fold_telemetry(self, blob, now):
         """Merge a node-reported telemetry blob into the live view, stamping the
@@ -273,18 +325,26 @@ class GatewayState:
             }
 
     def motion_inputs(self, now):
-        """Snapshot of everything `local_precheck` needs for a /motion decision."""
+        """Snapshot of everything `local_precheck` (+ the camera-motion check) needs
+        for a /motion decision."""
         with self._lock:
             irrigation = in_irrigation_window(
-                self.irrigation_windows, minutes_of_day(now / 1000.0, self.tz_offset_minutes)
+                self.irrigation_windows,
+                minutes_of_day(now / 1000.0, self.tz_offset_minutes),
             )
             return {
                 "armed": self.armed,
                 "override_stop": self.override_stop,
+                "auto_disarm_active": now < self.auto_disarm_until,
                 "maintenance": self.maintenance,
                 "irrigation": irrigation,
-                "rain_active": rain_active(self.latest_telemetry, now),
+                "rain_active": (
+                    rain_active(self.latest_telemetry, now)
+                    if self.rain_suppression_enabled
+                    else False
+                ),
                 "spray_seconds": self.spray_seconds,
+                "motion_sensitivity": self.motion_sensitivity,
             }
 
 
@@ -294,9 +354,18 @@ class GatewayState:
 # "edge not ok".
 # ---------------------------------------------------------------------------
 
+
 class EdgeClient:
-    def __init__(self, base_url, *, garden_id="default", device_id="default",
-                 node_id="default", token="", timeout=3.0):
+    def __init__(
+        self,
+        base_url,
+        *,
+        garden_id="default",
+        device_id="default",
+        node_id="default",
+        token="",
+        timeout=3.0,
+    ):
         self.base_url = base_url.rstrip("/")
         self.garden_id = garden_id
         self.device_id = device_id
@@ -330,7 +399,8 @@ class EdgeClient:
                 f"{self.base_url}/api/evidence",
                 data=jpeg_bytes,
                 headers=self._headers(trace_id, {"Content-Type": "image/jpeg"}),
-                timeout=self.timeout + 27.0,  # evidence carries the generous 30 s budget
+                timeout=self.timeout
+                + 27.0,  # evidence carries the generous 30 s budget
             )
             r.raise_for_status()
             return r.json()
@@ -338,8 +408,13 @@ class EdgeClient:
             outcome = "error"
             raise
         finally:
-            telemetry.emit("http", "POST /api/evidence", cid=trace_id,
-                           dur_ms=(time.perf_counter() - t0) * 1000.0, outcome=outcome)
+            telemetry.emit(
+                "http",
+                "POST /api/evidence",
+                cid=trace_id,
+                dur_ms=(time.perf_counter() - t0) * 1000.0,
+                outcome=outcome,
+            )
 
     def post_telemetry(self, blob, trace_id):
         t0 = time.perf_counter()
@@ -357,8 +432,13 @@ class EdgeClient:
             outcome = "error"
             raise
         finally:
-            telemetry.emit("http", "POST /api/telemetry", cid=trace_id,
-                           dur_ms=(time.perf_counter() - t0) * 1000.0, outcome=outcome)
+            telemetry.emit(
+                "http",
+                "POST /api/telemetry",
+                cid=trace_id,
+                dur_ms=(time.perf_counter() - t0) * 1000.0,
+                outcome=outcome,
+            )
 
     def get_state(self, trace_id):
         r = requests.get(
@@ -377,7 +457,8 @@ class EdgeClient:
         if detail:
             body["detail"] = detail
         r = requests.post(
-            f"{self.base_url}/api/alert", json=body,
+            f"{self.base_url}/api/alert",
+            json=body,
             headers=self._headers(trace_id, {"Content-Type": "application/json"}),
             timeout=self.timeout,
         )
@@ -392,23 +473,39 @@ class EdgeClient:
 # POSTs to a configured webhook (which a Twilio function / the edge can own).
 # ---------------------------------------------------------------------------
 
+
 class Alerter:
     def __init__(self, webhook_url=None, timeout=2.0):
         self.webhook_url = webhook_url
         self.timeout = timeout
 
     def node_down(self, node_id, last_seen_ms):
-        msg = (f"[gateway] ALERT node_down node_id={node_id} "
-               f"last_seen_ms={last_seen_ms} -> protection is now SILENT (fail-closed: no spray)")
+        msg = (
+            f"[gateway] ALERT node_down node_id={node_id} "
+            f"last_seen_ms={last_seen_ms} -> protection is now SILENT (fail-closed: no spray)"
+        )
         print(msg, flush=True)
-        telemetry.emit("alert", "node_down", args={"node_id": node_id, "last_seen_ms": last_seen_ms},
-                       outcome="warn", detail="node went DOWN")
+        telemetry.emit(
+            "alert",
+            "node_down",
+            args={"node_id": node_id, "last_seen_ms": last_seen_ms},
+            outcome="warn",
+            detail="node went DOWN",
+        )
         if self.webhook_url:
             try:
-                requests.post(self.webhook_url, json={
-                    "event": "node_down", "node_id": node_id, "last_seen_ms": last_seen_ms,
-                }, timeout=self.timeout)
-            except Exception as e:  # best-effort; an unreachable alerter must not crash the gateway
+                requests.post(
+                    self.webhook_url,
+                    json={
+                        "event": "node_down",
+                        "node_id": node_id,
+                        "last_seen_ms": last_seen_ms,
+                    },
+                    timeout=self.timeout,
+                )
+            except (
+                Exception
+            ) as e:  # best-effort; an unreachable alerter must not crash the gateway
                 print(f"[gateway] node_down webhook failed: {e}", flush=True)
 
 
@@ -416,11 +513,14 @@ class Alerter:
 # BACKGROUND WORKERS — arm-state sync + liveness watchdog.
 # ---------------------------------------------------------------------------
 
+
 class Gateway:
     """Wires state + edge client + alerter together and owns the HTTP server and
     background threads."""
 
-    def __init__(self, state, edge, alerter, *, sync_interval=5.0, watchdog_interval=10.0):
+    def __init__(
+        self, state, edge, alerter, *, sync_interval=5.0, watchdog_interval=10.0
+    ):
         self.state = state
         self.edge = edge
         self.alerter = alerter
@@ -445,9 +545,13 @@ class Gateway:
             self.state.fold_telemetry(body["telemetry"], now)
 
         inputs = self.state.motion_inputs(now)
-        precheck = local_precheck(inputs["armed"], inputs["override_stop"],
-                                  inputs["maintenance"], inputs["irrigation"],
-                                  inputs["rain_active"])
+        precheck = local_precheck(
+            inputs["armed"],
+            inputs["override_stop"],
+            inputs["maintenance"],
+            inputs["irrigation"],
+            inputs["rain_active"],
+        )
 
         edge_ok, edge_action, edge_reason = True, "none", None
         if precheck is None:
@@ -462,17 +566,29 @@ class Gateway:
                     edge_reason = verdict.get("reason")
                 except Exception as e:
                     edge_ok = False
-                    print(f"[gateway] /motion edge call failed: {e} -> fail-closed (no spray)", flush=True)
+                    print(
+                        f"[gateway] /motion edge call failed: {e} -> fail-closed (no spray)",
+                        flush=True,
+                    )
 
-        decision = resolve_motion(precheck, edge_ok, edge_action, edge_reason,
-                                  inputs["spray_seconds"])
+        decision = resolve_motion(
+            precheck, edge_ok, edge_action, edge_reason, inputs["spray_seconds"]
+        )
         if decision.get("spray"):
             with self.state._lock:
                 self.state.sprays += 1
-        telemetry.emit("motion", "decide", cid=trace_id, args={
-            "precheck": precheck, "edge_ok": edge_ok, "edge_action": edge_action,
-            "spray": decision.get("spray"),
-        }, detail=decision.get("reason"))
+        telemetry.emit(
+            "motion",
+            "decide",
+            cid=trace_id,
+            args={
+                "precheck": precheck,
+                "edge_ok": edge_ok,
+                "edge_action": edge_action,
+                "spray": decision.get("spray"),
+            },
+            detail=decision.get("reason"),
+        )
         telemetry.set_cid(None)
         return decision
 
@@ -489,7 +605,9 @@ class Gateway:
         try:
             self.edge.post_telemetry(_telemetry_for_edge(body), trace_id)
         except Exception as e:
-            print(f"[gateway] heartbeat -> edge telemetry forward failed: {e}", flush=True)
+            print(
+                f"[gateway] heartbeat -> edge telemetry forward failed: {e}", flush=True
+            )
         return self.state.operating_params()
 
     def handle_frame(self, body):
@@ -510,12 +628,20 @@ class Gateway:
     # -- background loops (each is a thin retry wrapper over a single-shot op,
     #    so the single-shot ops can be unit-tested without threads/sleeps) ----
     def sync_once(self):
-        """Pull the authoritative arm/override flags from the edge into local state.
-        On an edge error, HOLD the last known arm-state (the /motion path is
-        independently fail-closed on its own edge call)."""
+        """Pull the authoritative arm/override flags + rules-engine settings from the
+        edge into local state. On an edge error, HOLD the last known state (the
+        /motion path is independently fail-closed on its own edge call)."""
         try:
             st = self.edge.get_state(uuid.uuid4().hex[:16])
-            self.state.set_arm_state(st.get("armed", False), st.get("override_stop", False))
+            self.state.set_arm_state(
+                st.get("armed", False), st.get("override_stop", False)
+            )
+            self.state.set_settings(
+                st.get("motion_sensitivity", 0.3),
+                st.get("human_auto_disarm_minutes", 10),
+                st.get("rain_suppression_enabled", True),
+                st.get("auto_disarm_until", 0),
+            )
             return True
         except Exception as e:
             telemetry.emit("sync", "arm_state", outcome="error", detail=str(e))
@@ -538,9 +664,14 @@ class Gateway:
                 if isinstance(snap["last_seen_ms"], (int, float)):
                     secs = int((now_ms() - snap["last_seen_ms"]) / 1000)
                 detail = f"last seen {secs}s ago" if secs is not None else "never seen"
-                self.edge.post_alert("node_down", self.edge.node_id, snap["last_seen_ms"], detail=detail)
+                self.edge.post_alert(
+                    "node_down", self.edge.node_id, snap["last_seen_ms"], detail=detail
+                )
             except Exception as e:
-                print(f"[gateway] edge node_down notify failed: {e} (best-effort)", flush=True)
+                print(
+                    f"[gateway] edge node_down notify failed: {e} (best-effort)",
+                    flush=True,
+                )
         return down
 
     def _sync_loop(self):
@@ -553,7 +684,9 @@ class Gateway:
 
     def start_background(self):
         for target in (self._sync_loop, self._watchdog_loop):
-            t = threading.Thread(target=target, name=f"gw-{target.__name__}", daemon=True)
+            t = threading.Thread(
+                target=target, name=f"gw-{target.__name__}", daemon=True
+            )
             t.start()
             self._threads.append(t)
 
@@ -617,8 +750,11 @@ def _prune_frame_archive(archive_dir, max_frames):
     Frame names embed a monotonic ms timestamp, so lexical sort == chronological."""
     if max_frames <= 0:
         return
-    frames = sorted(f for f in os.listdir(archive_dir)
-                    if f.startswith("frame-") and f.endswith(".jpg"))
+    frames = sorted(
+        f
+        for f in os.listdir(archive_dir)
+        if f.startswith("frame-") and f.endswith(".jpg")
+    )
     for stale in frames[:-max_frames]:
         try:
             os.remove(os.path.join(archive_dir, stale))
@@ -629,6 +765,7 @@ def _prune_frame_archive(archive_dir, max_frames):
 # ---------------------------------------------------------------------------
 # HTTP SERVER — thin shell over the Gateway object.
 # ---------------------------------------------------------------------------
+
 
 def make_handler(gw):
     class Handler(BaseHTTPRequestHandler):
@@ -717,8 +854,14 @@ def build_gateway(args):
         irrigation_windows=_parse_windows(args.irrigation_window),
         tz_offset_minutes=args.tz_offset_minutes,
     )
-    edge = EdgeClient(args.edge, garden_id=args.garden_id, device_id=args.device_id,
-                      node_id=args.node_id, token=args.garden_token, timeout=args.edge_timeout)
+    edge = EdgeClient(
+        args.edge,
+        garden_id=args.garden_id,
+        device_id=args.device_id,
+        node_id=args.node_id,
+        token=args.garden_token,
+        timeout=args.edge_timeout,
+    )
     alerter = Alerter(webhook_url=args.alert_webhook)
     gw = Gateway(state, edge, alerter)
     gw._archive_dir = args.archive_dir
@@ -770,41 +913,73 @@ def _apply_pi_config(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fastly Garden Protector indoor Pi gateway (Tier 1)")
-    parser.add_argument("--listen", default="0.0.0.0:8088", help="LAN bind addr (default 0.0.0.0:8088)")
-    parser.add_argument("--edge", default=os.environ.get("GP_BACKEND", "http://localhost:7878"),
-                        help="Fastly Compute edge base URL (env GP_BACKEND)")
-    parser.add_argument("--garden-id", default=os.environ.get("GP_GARDEN_ID", "default"))
-    parser.add_argument("--device-id", default=os.environ.get("GP_DEVICE_ID", "default"))
+    parser = argparse.ArgumentParser(
+        description="Fastly Garden Protector indoor Pi gateway (Tier 1)"
+    )
+    parser.add_argument(
+        "--listen", default="0.0.0.0:8088", help="LAN bind addr (default 0.0.0.0:8088)"
+    )
+    parser.add_argument(
+        "--edge",
+        default=os.environ.get("GP_BACKEND", "http://localhost:7878"),
+        help="Fastly Compute edge base URL (env GP_BACKEND)",
+    )
+    parser.add_argument(
+        "--garden-id", default=os.environ.get("GP_GARDEN_ID", "default")
+    )
+    parser.add_argument(
+        "--device-id", default=os.environ.get("GP_DEVICE_ID", "default")
+    )
     parser.add_argument("--node-id", default=os.environ.get("GP_NODE_ID", "default"))
     parser.add_argument("--garden-token", default=os.environ.get("GP_GARDEN_TOKEN", ""))
     parser.add_argument("--edge-timeout", type=float, default=3.0)
     parser.add_argument("--spray-seconds", type=int, default=DEFAULT_SPRAY_SECONDS)
     parser.add_argument("--interval-s", type=int, default=DEFAULT_INTERVAL_S)
-    parser.add_argument("--irrigation-window", action="append",
-                        help="Suppress sprays in this local window, HH:MM-HH:MM (repeatable)")
-    parser.add_argument("--tz-offset-minutes", type=int, default=0,
-                        help="Fixed UTC offset for the irrigation-window clock (e.g. -240 for EDT)")
-    parser.add_argument("--alert-webhook", default=os.environ.get("GP_ALERT_WEBHOOK"),
-                        help="Optional URL POSTed on a node_down transition")
-    parser.add_argument("--archive-dir", default=os.environ.get("GP_FRAME_ARCHIVE"),
-                        help="DEBUG-ONLY: dir to archive time-lapse frames locally "
-                             "(bounded ring buffer, newest GP_FRAME_ARCHIVE_MAX frames; "
-                             "the edge owns the real archive). Unset in all deploy units.")
-    parser.add_argument("--configs-dir", default=os.environ.get("GP_CONFIGS_DIR", "configs"),
-                        help="pi-garden.json/secrets.json dir; when provisioned it is the "
-                             "source of truth for edge/garden/token (overrides a stale .env)")
+    parser.add_argument(
+        "--irrigation-window",
+        action="append",
+        help="Suppress sprays in this local window, HH:MM-HH:MM (repeatable)",
+    )
+    parser.add_argument(
+        "--tz-offset-minutes",
+        type=int,
+        default=0,
+        help="Fixed UTC offset for the irrigation-window clock (e.g. -240 for EDT)",
+    )
+    parser.add_argument(
+        "--alert-webhook",
+        default=os.environ.get("GP_ALERT_WEBHOOK"),
+        help="Optional URL POSTed on a node_down transition",
+    )
+    parser.add_argument(
+        "--archive-dir",
+        default=os.environ.get("GP_FRAME_ARCHIVE"),
+        help="DEBUG-ONLY: dir to archive time-lapse frames locally "
+        "(bounded ring buffer, newest GP_FRAME_ARCHIVE_MAX frames; "
+        "the edge owns the real archive). Unset in all deploy units.",
+    )
+    parser.add_argument(
+        "--configs-dir",
+        default=os.environ.get("GP_CONFIGS_DIR", "configs"),
+        help="pi-garden.json/secrets.json dir; when provisioned it is the "
+        "source of truth for edge/garden/token (overrides a stale .env)",
+    )
     args = parser.parse_args(argv)
     _apply_pi_config(args)
 
-    telemetry.init(garden_id=args.garden_id, device_id=args.device_id, node_id=args.node_id)
+    telemetry.init(
+        garden_id=args.garden_id, device_id=args.device_id, node_id=args.node_id
+    )
     gw = build_gateway(args)
     gw.start_background()
 
     host, _, port = args.listen.rpartition(":")
     server = ThreadingHTTPServer((host or "0.0.0.0", int(port)), make_handler(gw))
-    print(f"[gateway] listening on {args.listen} -> edge {args.edge} "
-          f"(garden={args.garden_id} device={args.device_id})", flush=True)
+    print(
+        f"[gateway] listening on {args.listen} -> edge {args.edge} "
+        f"(garden={args.garden_id} device={args.device_id})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
