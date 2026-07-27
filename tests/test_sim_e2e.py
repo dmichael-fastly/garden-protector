@@ -14,6 +14,7 @@ required (and all the optional) peripherals are fitted:
 
 Everything is deterministic (scene colour -> verdict) and uses ephemeral ports.
 """
+
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -31,11 +32,13 @@ class Harness:
         self.state = gw.GatewayState(spray_seconds=spray_seconds)
         self.edge_client = gw.EdgeClient(self.edge_url, node_id="node-sim")
         self.alerter = _CapturingAlerter()
-        self.gw = gw.Gateway(self.state, self.edge_client, self.alerter)
+        self.camd = _StubCamd()
+        self.gw = gw.Gateway(self.state, self.edge_client, self.alerter, camd=self.camd)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), gw.make_handler(self.gw))
         self.gw_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self._t = threading.Thread(
-            target=self.server.serve_forever, args=(0.02,), daemon=True)
+            target=self.server.serve_forever, args=(0.02,), daemon=True
+        )
         self._t.start()
         self.node = ns.NodeSim(self.gw_url, fitted=fitted, reservoir_ok=reservoir_ok)
         self.gw.sync_once()  # learn armed=True from the edge
@@ -44,6 +47,18 @@ class Harness:
         self.server.shutdown()
         self.server.server_close()
         self.edge.stop()
+
+
+class _StubCamd:
+    """Always-clear camera-motion check. These e2e tests exercise the EDGE round-trip
+    (rain/human/critter/reservoir), not the camera-motion-verification gate itself, and
+    there is no real camera_daemon listening in this harness."""
+
+    def motion_score(self, device_id):
+        return {"score": 1.0, "ts": 0}
+
+    def snapshot(self, device_id):
+        return None
 
 
 class _CapturingAlerter(gw.Alerter):
@@ -90,8 +105,8 @@ def test_edge_rain_backstop(harness):
     # Heartbeat reports rain (reaches the edge), but the incident telemetry is dry
     # so the gateway does NOT locally veto -> the EDGE backstop must suppress.
     harness.node.set_rain(True)
-    harness.node.send_heartbeat()           # edge now knows it's raining (fresh)
-    harness.node.set_rain(False)            # incident itself reports dry
+    harness.node.send_heartbeat()  # edge now knows it's raining (fresh)
+    harness.node.set_rain(False)  # incident itself reports dry
     reply = harness.node.radar_trip("raccoon")
     assert reply == {"spray": False, "reason": "rain"}
     assert ("POST", "/api/evidence") in harness.edge.requests  # edge WAS consulted
@@ -108,8 +123,8 @@ def test_empty_reservoir_sprays_air():
     h = Harness(fitted=ns.OPTIONAL_PERIPHERALS, reservoir_ok=False)
     try:
         reply = h.node.radar_trip("fox")
-        assert reply["spray"] is True               # the edge said mitigate
-        assert h.node.counters["sprays"] == 1       # the node opened the valve
+        assert reply["spray"] is True  # the edge said mitigate
+        assert h.node.counters["sprays"] == 1  # the node opened the valve
         assert h.node.state["spray_confirmed"] is False  # ...but no water flowed
     finally:
         h.close()
@@ -119,9 +134,9 @@ def test_hard_cap_enforced_by_node():
     h = Harness(spray_seconds=10)  # gateway over-requests
     try:
         reply = h.node.radar_trip("raccoon")
-        assert reply["seconds"] == 10               # gateway asked for 10
+        assert reply["seconds"] == 10  # gateway asked for 10
         secs, _ = ns.actuate(reply)
-        assert secs == ns.HARD_CAP_SECONDS          # node still capped to 4
+        assert secs == ns.HARD_CAP_SECONDS  # node still capped to 4
     finally:
         h.close()
 
@@ -140,7 +155,9 @@ def test_node_liveness_and_down_alert(harness):
     harness.node.send_heartbeat()
     assert harness.gw.check_liveness_once() is False  # just heard from it
     # Force the last-seen far into the past, then re-check.
-    harness.state.fold_telemetry({}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 30) * 1000)
+    harness.state.fold_telemetry(
+        {}, gw.now_ms() - (gw.NODE_OFFLINE_AFTER_SECS + 30) * 1000
+    )
     assert harness.gw.check_liveness_once() is True
     assert len(harness.alerter.fired) == 1
     # The gateway also notified the edge (edge -> Twilio SMS path) on the transition.

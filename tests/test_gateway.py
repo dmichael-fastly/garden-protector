@@ -196,6 +196,7 @@ def test_state_motion_inputs_auto_disarm_active_before_expiry():
 
 class _StubEdge:
     node_id = "node-1"
+    device_id = "cam1"
 
     def __init__(self, action="mitigate", reason=None, raise_exc=False):
         self.action, self.reason, self.raise_exc = action, reason, raise_exc
@@ -219,6 +220,32 @@ class _StubEdge:
         return {"dispatched": False, "reason": "not_configured"}
 
 
+class _StubCamd:
+    def __init__(
+        self,
+        score=1.0,
+        raise_on_score=False,
+        snapshot_bytes=None,
+        raise_on_snapshot=False,
+    ):
+        self.score, self.raise_on_score = score, raise_on_score
+        self.snapshot_bytes, self.raise_on_snapshot = snapshot_bytes, raise_on_snapshot
+        self.score_calls = 0
+        self.snapshot_calls = 0
+
+    def motion_score(self, device_id):
+        self.score_calls += 1
+        if self.raise_on_score:
+            raise RuntimeError("camd down")
+        return {"score": self.score, "ts": 1_782_000_000.0}
+
+    def snapshot(self, device_id):
+        self.snapshot_calls += 1
+        if self.raise_on_snapshot:
+            raise RuntimeError("camd down")
+        return self.snapshot_bytes
+
+
 def _motion_body(scene_bytes=b"jpegbytes", raining=False):
     return {
         "bed": 1,
@@ -227,9 +254,9 @@ def _motion_body(scene_bytes=b"jpegbytes", raining=False):
     }
 
 
-def _gateway(edge, **state_kw):
+def _gateway(edge, *, camd=None, **state_kw):
     st = gw.GatewayState(**state_kw)
-    return gw.Gateway(st, edge, gw.Alerter()), st
+    return gw.Gateway(st, edge, gw.Alerter(), camd=camd or _StubCamd()), st
 
 
 def test_handle_motion_armed_mitigate_sprays():
@@ -275,6 +302,69 @@ def test_handle_motion_human_veto_from_edge():
     out = g.handle_motion(_motion_body())
     assert out == {"spray": False, "reason": "human"}
     assert edge.evidence_calls == 1
+
+
+def test_handle_motion_camd_unreachable_fails_closed():
+    edge = _StubEdge(action="mitigate")
+    camd = _StubCamd(raise_on_score=True)
+    g, st = _gateway(edge, camd=camd)
+    st.set_arm_state(True, False)
+    out = g.handle_motion(_motion_body())
+    assert out == {"spray": False, "reason": "camd_unreachable"}
+    assert edge.evidence_calls == 0
+
+
+def test_handle_motion_below_sensitivity_vetoes_locally():
+    edge = _StubEdge(action="mitigate")
+    camd = _StubCamd(score=0.1)  # below the default 0.3 sensitivity
+    g, st = _gateway(edge, camd=camd)
+    st.set_arm_state(True, False)
+    out = g.handle_motion(_motion_body())
+    assert out == {"spray": False, "reason": "video_sensitivity"}
+    assert edge.evidence_calls == 0
+
+
+def test_handle_motion_auto_disarm_active_short_circuits_before_camd():
+    edge = _StubEdge(action="mitigate")
+    camd = _StubCamd()
+    g, st = _gateway(edge, camd=camd)
+    st.set_arm_state(True, False)
+    st.set_settings(
+        motion_sensitivity=0.3,
+        human_auto_disarm_minutes=10,
+        rain_suppression_enabled=True,
+        auto_disarm_until=99_999_999_999_999,
+    )
+    out = g.handle_motion(_motion_body())
+    assert out == {"spray": False, "reason": "auto_disarm"}
+    assert camd.score_calls == 0  # never spent a camd call
+    assert edge.evidence_calls == 0
+
+
+def test_handle_motion_sources_snapshot_when_body_has_no_image():
+    edge = _StubEdge(action="mitigate")
+    camd = _StubCamd(score=1.0, snapshot_bytes=b"fetched-jpeg-bytes")
+    g, st = _gateway(edge, camd=camd)
+    st.set_arm_state(True, False)
+    body = {
+        "bed": 1,
+        "telemetry": {"raining": False},
+    }  # no jpeg_b64 -- real radar-node shape
+    out = g.handle_motion(body)
+    assert out == {"spray": True, "seconds": st.spray_seconds}
+    assert camd.snapshot_calls == 1
+    assert edge.evidence_calls == 1
+
+
+def test_handle_motion_no_image_anywhere_fails_closed():
+    edge = _StubEdge(action="mitigate")
+    camd = _StubCamd(score=1.0, snapshot_bytes=None)  # camd has no frame yet either
+    g, st = _gateway(edge, camd=camd)
+    st.set_arm_state(True, False)
+    body = {"bed": 1, "telemetry": {"raining": False}}
+    out = g.handle_motion(body)
+    assert out == {"spray": False, "reason": "edge_unreachable"}
+    assert edge.evidence_calls == 0
 
 
 # --- arm-state sync + node-down alert -------------------------------------

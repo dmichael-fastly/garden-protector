@@ -466,6 +466,35 @@ class EdgeClient:
         return r.json() if r.content else {}
 
 
+class CamDaemonClient:
+    """Local HTTP client to camera_daemon (127.0.0.1:8090 by default) for the
+    gateway's pre-edge motion verification + evidence-image sourcing. Mirrors
+    EdgeClient's idiom: any failure raises, and the caller (handle_motion) treats
+    that as fail-closed."""
+
+    def __init__(self, base_url="http://127.0.0.1:8090", *, timeout=1.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def motion_score(self, device_id):
+        r = requests.get(
+            f"{self.base_url}/motion_score",
+            params={"device": device_id},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def snapshot(self, device_id):
+        r = requests.get(
+            f"{self.base_url}/snapshot",
+            params={"device": device_id},
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        return r.content
+
+
 # ---------------------------------------------------------------------------
 # ALERTING — a DOWN node fails *closed* (no spray) so loss of protection is
 # silent. The production path is edge -> Twilio (a `node_down` SMS); that needs
@@ -515,15 +544,23 @@ class Alerter:
 
 
 class Gateway:
-    """Wires state + edge client + alerter together and owns the HTTP server and
-    background threads."""
+    """Wires state + edge client + camd client + alerter together and owns the
+    HTTP server and background threads."""
 
     def __init__(
-        self, state, edge, alerter, *, sync_interval=5.0, watchdog_interval=10.0
+        self,
+        state,
+        edge,
+        alerter,
+        *,
+        camd=None,
+        sync_interval=5.0,
+        watchdog_interval=10.0,
     ):
         self.state = state
         self.edge = edge
         self.alerter = alerter
+        self.camd = camd or CamDaemonClient()
         self.sync_interval = sync_interval
         self.watchdog_interval = watchdog_interval
         self._stop = threading.Event()
@@ -531,8 +568,9 @@ class Gateway:
 
     # -- /motion handling (the safety path) --------------------------------
     def handle_motion(self, body):
-        """Apply the local precheck, round-trip the edge if needed, and return the
-        spray directive. Mints a per-incident 16-hex trace id, like the Pi client."""
+        """Apply the local precheck, the camera-motion verification, round-trip the
+        edge if needed, and return the spray directive. Mints a per-incident 16-hex
+        trace id, like the Pi client."""
         trace_id = uuid.uuid4().hex[:16]
         telemetry.set_cid(trace_id)
         with self.state._lock:
@@ -548,31 +586,61 @@ class Gateway:
         precheck = local_precheck(
             inputs["armed"],
             inputs["override_stop"],
+            inputs["auto_disarm_active"],
             inputs["maintenance"],
             inputs["irrigation"],
             inputs["rain_active"],
         )
 
+        motion_veto_reason = None
         edge_ok, edge_action, edge_reason = True, "none", None
         if precheck is None:
-            # Only spend an edge classification when nothing local already vetoed.
-            jpeg = _extract_jpeg(body)
-            if jpeg is None:
-                edge_ok, edge_reason = False, "no_image"
+            try:
+                score = self.camd.motion_score(self.edge.device_id).get("score")
+            except Exception as e:
+                print(
+                    f"[gateway] /motion_score query failed: {e} -> fail-closed (no spray)",
+                    flush=True,
+                )
+                motion_veto_reason = "camd_unreachable"
             else:
-                try:
-                    verdict = self.edge.post_evidence(jpeg, trace_id)
-                    edge_action = verdict.get("action", "none")
-                    edge_reason = verdict.get("reason")
-                except Exception as e:
-                    edge_ok = False
-                    print(
-                        f"[gateway] /motion edge call failed: {e} -> fail-closed (no spray)",
-                        flush=True,
-                    )
+                if (
+                    not isinstance(score, (int, float))
+                    or score < inputs["motion_sensitivity"]
+                ):
+                    motion_veto_reason = "video_sensitivity"
+
+            if motion_veto_reason is None:
+                jpeg = _extract_jpeg(body)
+                if jpeg is None:
+                    # The real radar node has no camera of its own — source the
+                    # incident frame from camera_daemon instead.
+                    try:
+                        jpeg = self.camd.snapshot(self.edge.device_id)
+                    except Exception as e:
+                        print(f"[gateway] /snapshot fetch failed: {e}", flush=True)
+                        jpeg = None
+                if jpeg is None:
+                    edge_ok, edge_reason = False, "no_image"
+                else:
+                    try:
+                        verdict = self.edge.post_evidence(jpeg, trace_id)
+                        edge_action = verdict.get("action", "none")
+                        edge_reason = verdict.get("reason")
+                    except Exception as e:
+                        edge_ok = False
+                        print(
+                            f"[gateway] /motion edge call failed: {e} -> fail-closed (no spray)",
+                            flush=True,
+                        )
 
         decision = resolve_motion(
-            precheck, edge_ok, edge_action, edge_reason, inputs["spray_seconds"]
+            precheck,
+            motion_veto_reason,
+            edge_ok,
+            edge_action,
+            edge_reason,
+            inputs["spray_seconds"],
         )
         if decision.get("spray"):
             with self.state._lock:
@@ -583,6 +651,7 @@ class Gateway:
             cid=trace_id,
             args={
                 "precheck": precheck,
+                "motion_veto_reason": motion_veto_reason,
                 "edge_ok": edge_ok,
                 "edge_action": edge_action,
                 "spray": decision.get("spray"),
@@ -862,8 +931,9 @@ def build_gateway(args):
         token=args.garden_token,
         timeout=args.edge_timeout,
     )
+    camd = CamDaemonClient(args.camd_url)
     alerter = Alerter(webhook_url=args.alert_webhook)
-    gw = Gateway(state, edge, alerter)
+    gw = Gateway(state, edge, alerter, camd=camd)
     gw._archive_dir = args.archive_dir
     return gw
 
@@ -933,6 +1003,11 @@ def main(argv=None):
     parser.add_argument("--node-id", default=os.environ.get("GP_NODE_ID", "default"))
     parser.add_argument("--garden-token", default=os.environ.get("GP_GARDEN_TOKEN", ""))
     parser.add_argument("--edge-timeout", type=float, default=3.0)
+    parser.add_argument(
+        "--camd-url",
+        default=os.environ.get("GP_CAMD_URL", "http://127.0.0.1:8090"),
+        help="camera_daemon base URL for motion-score + snapshot queries (env GP_CAMD_URL)",
+    )
     parser.add_argument("--spray-seconds", type=int, default=DEFAULT_SPRAY_SECONDS)
     parser.add_argument("--interval-s", type=int, default=DEFAULT_INTERVAL_S)
     parser.add_argument(
