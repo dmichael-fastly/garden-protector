@@ -120,6 +120,13 @@ struct StateResponse {
     node: NodeStatus,
     /// Timestamp of the most recent alarm (millis since epoch), or 0 if none.
     last_alarm_ts: u64,
+    /// Rules-engine tuning knobs (Gateway-Edge Hybrid Rules Engine, Sections A/D).
+    motion_sensitivity: f32,
+    human_auto_disarm_minutes: u32,
+    rain_suppression_enabled: bool,
+    /// 0 unless something has written it (nothing does yet — Section E, human
+    /// detection, is an open research item; this field is read-ready ahead of it).
+    auto_disarm_until: u64,
 }
 
 /// Control command body for `POST /api/control`.
@@ -857,6 +864,60 @@ fn write_flags(armed: bool, override_stop: bool, gid: &str) -> Result<(), Error>
     Ok(())
 }
 
+/// Pure parsing for the rules-engine settings — each arg is the raw KV lookup
+/// result (`Option<String>`), already fetched by the caller. Unreadable/absent
+/// values fall back to the spec's defaults. Testable without a KVStore.
+fn parse_settings_kv(
+    motion_sensitivity: Option<String>,
+    human_auto_disarm_minutes: Option<String>,
+    rain_suppression_enabled: Option<String>,
+    auto_disarm_until: Option<String>,
+) -> (f32, u32, bool, u64) {
+    let motion_sensitivity = motion_sensitivity
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(0.3);
+    let human_auto_disarm_minutes = human_auto_disarm_minutes
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let rain_suppression_enabled = parse_flag(rain_suppression_enabled, true);
+    let auto_disarm_until = auto_disarm_until
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (
+        motion_sensitivity,
+        human_auto_disarm_minutes,
+        rain_suppression_enabled,
+        auto_disarm_until,
+    )
+}
+
+/// Reads the rules-engine settings for garden `gid` from `garden_state`, defaulting
+/// to the spec's safe values when the store or any individual key is missing.
+fn read_settings(gid: &str) -> (f32, u32, bool, u64) {
+    match KVStore::open(STATE_STORE) {
+        Ok(Some(store)) => parse_settings_kv(
+            store
+                .lookup_str(&key(gid, "settings/motion_sensitivity"))
+                .ok()
+                .flatten(),
+            store
+                .lookup_str(&key(gid, "settings/human_auto_disarm_minutes"))
+                .ok()
+                .flatten(),
+            store
+                .lookup_str(&key(gid, "settings/rain_suppression_enabled"))
+                .ok()
+                .flatten(),
+            store
+                .lookup_str(&key(gid, "state/auto_disarm_until"))
+                .ok()
+                .flatten(),
+        ),
+        _ => parse_settings_kv(None, None, None, None),
+    }
+}
+
 /// Per-event smart-Stop state (RFC: three-mode + per-event abort). Two per-garden
 /// STRING fields in `garden_state`, keyed via the SAME `key` helper as the flags:
 ///   * `abort_cid`         — the cid of the spray the user aborted via Stop (one-shot;
@@ -1069,26 +1130,33 @@ fn garden_summary(store: &KVStore, gid: &str) -> (serde_json::Value, serde_json:
 /// resolves to the legacy flat keys, so single-tenant behavior is unchanged.
 fn build_state(gid: &str) -> StateResponse {
     let cfg = config_flags();
-    let (armed, override_stop, latest_event, telemetry, last_alarm_ts) = match KVStore::open(STATE_STORE) {
-        Ok(Some(store)) => {
-            let (a, o) = flags_from(&store, cfg, gid);
-            let (ev, tel) = garden_summary(&store, gid);
-            let last_ts = store
-                .lookup_str(&key(gid, "last_alarm_ts"))
-                .ok()
-                .flatten()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            (a, o, ev, tel, last_ts)
-        }
-        _ => (
-            cfg.0,
-            cfg.1,
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            0,
-        ),
-    };
+    let (armed, override_stop, latest_event, telemetry, last_alarm_ts) =
+        match KVStore::open(STATE_STORE) {
+            Ok(Some(store)) => {
+                let (a, o) = flags_from(&store, cfg, gid);
+                let (ev, tel) = garden_summary(&store, gid);
+                let last_ts = store
+                    .lookup_str(&key(gid, "last_alarm_ts"))
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                (a, o, ev, tel, last_ts)
+            }
+            _ => (
+                cfg.0,
+                cfg.1,
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                0,
+            ),
+        };
+    let (
+        motion_sensitivity,
+        human_auto_disarm_minutes,
+        rain_suppression_enabled,
+        auto_disarm_until,
+    ) = read_settings(gid);
     StateResponse {
         mode: derive_mode(armed, override_stop).as_str(),
         armed,
@@ -1097,6 +1165,10 @@ fn build_state(gid: &str) -> StateResponse {
         latest_event,
         node: build_node_status(telemetry, now_ms()),
         last_alarm_ts,
+        motion_sensitivity,
+        human_auto_disarm_minutes,
+        rain_suppression_enabled,
+        auto_disarm_until,
     }
 }
 
@@ -4022,5 +4094,47 @@ mod tests {
         assert!(m.contains("'node-1'") && m.contains("'default'") && m.contains("OFFLINE"));
         let m2 = node_down_message("backyard", "n2", Some("last seen 200s ago"));
         assert!(m2.ends_with("last seen 200s ago"));
+    }
+
+    #[test]
+    fn test_parse_settings_kv_defaults_when_absent() {
+        assert_eq!(
+            parse_settings_kv(None, None, None, None),
+            (0.3, 10, true, 0)
+        );
+    }
+
+    #[test]
+    fn test_parse_settings_kv_parses_valid_values() {
+        assert_eq!(
+            parse_settings_kv(
+                Some("0.6".to_string()),
+                Some("15".to_string()),
+                Some("false".to_string()),
+                Some("123456".to_string()),
+            ),
+            (0.6, 15, false, 123456)
+        );
+    }
+
+    #[test]
+    fn test_parse_settings_kv_out_of_range_sensitivity_falls_back_to_default() {
+        let (sensitivity, _, _, _) = parse_settings_kv(Some("1.5".to_string()), None, None, None);
+        assert_eq!(sensitivity, 0.3);
+        let (sensitivity, _, _, _) = parse_settings_kv(Some("-0.2".to_string()), None, None, None);
+        assert_eq!(sensitivity, 0.3);
+    }
+
+    #[test]
+    fn test_parse_settings_kv_garbage_strings_fall_back_to_defaults() {
+        assert_eq!(
+            parse_settings_kv(
+                Some("not-a-float".to_string()),
+                Some("not-a-u32".to_string()),
+                Some("maybe".to_string()),
+                Some("nope".to_string()),
+            ),
+            (0.3, 10, true, 0)
+        );
     }
 }
