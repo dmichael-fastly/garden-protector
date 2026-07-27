@@ -17,9 +17,11 @@ use crate::{
     event_header_html, help_header_html, history_header_html, is_ip_locked_out, latest_event_from,
     latest_telemetry_from, load_alarm_log, log_evt, now_ms, now_secs, read_devices,
     record_failed_attempt, reset_failed_attempts, resolve_safety_id, timelapse_header_html,
-    viewer_login_html, ALARMS_HTML, DASHBOARD_HTML, EVENT_HTML, FAVICON_ICO, GARDEN_AUTH_HEADER,
-    HELP_HTML, STATE_STORE, TIMELAPSE_HTML, VIEWER_COOKIE, VIEWER_SESSION_TTL_SECS,
+    viewer_login_html, SettingsRequest, ALARMS_HTML, DASHBOARD_HTML, EVENT_HTML, FAVICON_ICO,
+    GARDEN_AUTH_HEADER, HELP_HTML, STATE_STORE, TIMELAPSE_HTML, VIEWER_COOKIE,
+    VIEWER_SESSION_TTL_SECS,
 };
+use crate::{validate_settings_body, write_settings};
 use fastly::http::StatusCode;
 use fastly::kv_store::KVStore;
 use fastly::{Error, Request, Response};
@@ -1379,6 +1381,72 @@ pub fn handle_alarm_delete(mut req: Request, trace_id: &str) -> Result<Response,
     );
     Ok(Response::from_status(StatusCode::OK)
         .with_body_json(&serde_json::json!({"ok": true, "deleted": deleted}))?)
+}
+
+/// `POST /api/settings` — save the rules-engine tuning knobs (motion sensitivity,
+/// human auto-disarm window, rain suppression toggle). ADMIN-ONLY (valid
+/// `X-Garden-Auth` token), same gate as the alarms admin CRUD (`alarm_is_admin`).
+/// Body: `{"motion_sensitivity":0.3,"human_auto_disarm_minutes":10,"rain_suppression_enabled":true}`.
+/// Returns the saved values echoed back, or 400/401/503 on failure.
+pub fn handle_settings(mut req: Request, trace_id: &str) -> Result<Response, Error> {
+    let gid_owned = browser_garden_id();
+    let gid = resolve_safety_id(&gid_owned, trace_id, "settings", "garden_id");
+    if !alarm_is_admin(&req, gid) {
+        log_evt(
+            trace_id,
+            "settings",
+            "auth",
+            "warn",
+            &format!("garden={} unauthorized -> 401", gid),
+        );
+        return Ok(Response::from_status(StatusCode::UNAUTHORIZED)
+            .with_body("Unauthorized: saving settings requires a valid X-Garden-Auth token"));
+    }
+    let body = req.take_body().into_bytes();
+    let settings_req: SettingsRequest = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(Response::from_status(StatusCode::BAD_REQUEST).with_body(
+                "Expected JSON {\"motion_sensitivity\":0.0-1.0,\"human_auto_disarm_minutes\":<u32>,\"rain_suppression_enabled\":<bool>}",
+            ));
+        }
+    };
+    if !validate_settings_body(&settings_req) {
+        return Ok(Response::from_status(StatusCode::BAD_REQUEST)
+            .with_body("motion_sensitivity must be between 0.0 and 1.0"));
+    }
+    if write_settings(
+        gid,
+        settings_req.motion_sensitivity,
+        settings_req.human_auto_disarm_minutes,
+        settings_req.rain_suppression_enabled,
+    )
+    .is_err()
+    {
+        return Ok(Response::from_status(StatusCode::SERVICE_UNAVAILABLE)
+            .with_body("State store unavailable; settings not persisted"));
+    }
+    log_evt(
+        trace_id,
+        "settings",
+        "write",
+        "ok",
+        &format!(
+            "garden={} motion_sensitivity={} human_auto_disarm_minutes={} rain_suppression_enabled={}",
+            gid,
+            settings_req.motion_sensitivity,
+            settings_req.human_auto_disarm_minutes,
+            settings_req.rain_suppression_enabled
+        ),
+    );
+    Ok(
+        Response::from_status(StatusCode::OK).with_body_json(&serde_json::json!({
+            "ok": true,
+            "motion_sensitivity": settings_req.motion_sensitivity,
+            "human_auto_disarm_minutes": settings_req.human_auto_disarm_minutes,
+            "rain_suppression_enabled": settings_req.rain_suppression_enabled,
+        }))?,
+    )
 }
 
 /// `POST /api/alarms/prune?mode=days&keep=N` (or `mode=count`) — retention sweep over the alarm

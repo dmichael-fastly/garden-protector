@@ -918,6 +918,51 @@ fn read_settings(gid: &str) -> (f32, u32, bool, u64) {
     }
 }
 
+/// `POST /api/settings` body.
+#[derive(Deserialize)]
+struct SettingsRequest {
+    motion_sensitivity: f32,
+    human_auto_disarm_minutes: u32,
+    rain_suppression_enabled: bool,
+}
+
+/// `motion_sensitivity` must be a valid fraction (spec: 0.0-1.0). No bounds are
+/// enforced on `human_auto_disarm_minutes`/`rain_suppression_enabled` — any
+/// value that parses to the right type is acceptable.
+fn validate_settings_body(v: &SettingsRequest) -> bool {
+    (0.0..=1.0).contains(&v.motion_sensitivity)
+}
+
+/// Persists the 3 admin-configurable settings for garden `gid`. `auto_disarm_until`
+/// is edge-internal state (set only by the human-detection path, Section E), not
+/// admin-writable, so it has no write path here.
+fn write_settings(
+    gid: &str,
+    motion_sensitivity: f32,
+    human_auto_disarm_minutes: u32,
+    rain_suppression_enabled: bool,
+) -> Result<(), Error> {
+    let mut store = KVStore::open(STATE_STORE)?
+        .ok_or_else(|| Error::msg("KV Store 'garden_state' not found"))?;
+    store.insert(
+        &key(gid, "settings/motion_sensitivity"),
+        motion_sensitivity.to_string(),
+    )?;
+    store.insert(
+        &key(gid, "settings/human_auto_disarm_minutes"),
+        human_auto_disarm_minutes.to_string(),
+    )?;
+    store.insert(
+        &key(gid, "settings/rain_suppression_enabled"),
+        if rain_suppression_enabled {
+            "true"
+        } else {
+            "false"
+        },
+    )?;
+    Ok(())
+}
+
 /// Per-event smart-Stop state (RFC: three-mode + per-event abort). Two per-garden
 /// STRING fields in `garden_state`, keyed via the SAME `key` helper as the flags:
 ///   * `abort_cid`         — the cid of the spray the user aborted via Stop (one-shot;
@@ -1514,6 +1559,7 @@ fn main(req: Request) -> Result<Response, Error> {
         (&Method::POST, "/api/archive/prune") => handle_archive_prune(req, &trace_id),
         (&Method::POST, "/api/archive/wipe") => handle_archive_wipe(req, &trace_id),
         (&Method::POST, "/api/control") => handle_control(req, &trace_id),
+        (&Method::POST, "/api/settings") => routes::handle_settings(req, &trace_id),
         // Alarms: the list + per-species recommendations (GET /api/alarms), one alarm for an
         // event key (GET /api/alarm), and tagging/management. Tagging a NEW alarm is viewer-
         // gated; CHANGING a tag, DELETING an alarm, and the retention prune/wipe require a valid
@@ -4136,5 +4182,33 @@ mod tests {
             ),
             (0.3, 10, true, 0)
         );
+    }
+
+    #[test]
+    fn test_validate_settings_body_accepts_boundary_values() {
+        assert!(validate_settings_body(&SettingsRequest {
+            motion_sensitivity: 0.0,
+            human_auto_disarm_minutes: 10,
+            rain_suppression_enabled: true,
+        }));
+        assert!(validate_settings_body(&SettingsRequest {
+            motion_sensitivity: 1.0,
+            human_auto_disarm_minutes: 10,
+            rain_suppression_enabled: true,
+        }));
+    }
+
+    #[test]
+    fn test_validate_settings_body_rejects_out_of_range_sensitivity() {
+        assert!(!validate_settings_body(&SettingsRequest {
+            motion_sensitivity: 1.1,
+            human_auto_disarm_minutes: 10,
+            rain_suppression_enabled: true,
+        }));
+        assert!(!validate_settings_body(&SettingsRequest {
+            motion_sensitivity: -0.1,
+            human_auto_disarm_minutes: 10,
+            rain_suppression_enabled: true,
+        }));
     }
 }
