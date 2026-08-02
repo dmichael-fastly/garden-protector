@@ -62,6 +62,7 @@ trips = 0
 bursts = 0
 t_boot = time.ticks_ms()
 ntp_ok = False
+local_rain_active = False
 
 
 # ---- logging: [HH:MM:SS] <icon> message ----
@@ -148,6 +149,41 @@ def is_radar_connected():
     return True
 
 
+def update_rain_state(res_bytes):
+    global local_rain_active
+    if not res_bytes:
+        return
+    try:
+        parts = res_bytes.decode().split("\r\n\r\n", 1)
+        if len(parts) == 2:
+            data = json.loads(parts[1])
+            local_rain_active = data.get("rain_active", False)
+    except Exception as e:
+        pass
+
+
+def query_motion():
+    body = json.dumps({
+        "bed": 1,
+        "ts_ms": int(time.time()) * 1000,
+        "telemetry": {
+            "rssi": wlan.status("rssi") if wlan.isconnected() else 0,
+        }
+    })
+    res = http_post(PI_IP, GW_PORT, "/motion", body)
+    if res:
+        try:
+            parts = res.decode().split("\r\n\r\n", 1)
+            if len(parts) == 2:
+                data = json.loads(parts[1])
+                # Sync rain state from motion too
+                global local_rain_active
+                local_rain_active = data.get("rain_active", False)
+                return data
+        except Exception as e:
+            log("⚠️", "failed to parse motion response: %s" % e)
+    return None
+
 
 def send_heartbeat():
     beat = {
@@ -156,7 +192,9 @@ def send_heartbeat():
         "uptime_s": time.ticks_diff(time.ticks_ms(), t_boot) // 1000,
         "radar_connected": is_radar_connected(),
     }
-    if http_post(PI_IP, GW_PORT, "/heartbeat", json.dumps(beat)):
+    res = http_post(PI_IP, GW_PORT, "/heartbeat", json.dumps(beat))
+    update_rain_state(res)
+    if res:
         log("\U0001f493", "heartbeat ok")  # 💓
     else:
         log("\U0001f494", "heartbeat no ack")  # 💔
@@ -226,13 +264,26 @@ try:
         if level and not last:  # rising edge = a new motion trip
             trips += 1
             if armed:
-                log("\U0001f6a8", "RADAR TRIP #%d -> spray + photo" % trips)  # 🚨
-                burst(BURST_S)  # local deterrent FIRST (never network-gated)
-                trigger_capture()  # then grab evidence (Pi buffer stays fresh)
-                idle(REFRACTORY_S * 1000)  # stay blind after firing
+                if local_rain_active:
+                    log("🌧️", "RADAR TRIP #%d ignored: actively raining" % trips)
+                    idle(REFRACTORY_S * 1000)
+                    last = radar.value()
+                    continue
+
+                log("🚨", "RADAR TRIP #%d -> checking with gateway" % trips)
+                reply = query_motion()
+                if reply and reply.get("spray") is True:
+                    sec = reply.get("seconds", BURST_S)
+                    burst(sec)
+                else:
+                    reason = reply.get("reason", "no ack") if reply else "timeout"
+                    log("🛡️", "withheld by gateway: %s" % reason)
+                
+                # Stay blind after any check (spray OR veto)
+                idle(REFRACTORY_S * 1000)
                 last = radar.value()
                 continue
-            log("\U0001f634", "RADAR TRIP #%d -> disarmed, held" % trips)  # 😴
+            log("💤", "RADAR TRIP #%d -> disarmed, held" % trips)
         last = level
         time.sleep_ms(20)
 except KeyboardInterrupt:
