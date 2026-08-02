@@ -1716,97 +1716,117 @@ fn handle_evidence(
         );
     }
 
-    // Preprocess the JPEG image
-    let input_tensor = match preprocess_image(image_bytes) {
-        Ok(t) => t,
-        Err(e) => {
-            log_evt(
-                trace_id,
-                "evidence",
-                "preprocess",
-                "error",
-                &format!("{} -> 422", e),
-            );
-            return Ok(Response::from_status(StatusCode::UNPROCESSABLE_ENTITY)
-                .with_body(format!("Image preprocessing failed: {}", e)));
-        }
-    };
-    log_evt(
-        trace_id,
-        "evidence",
-        "preprocess",
-        "ok",
-        "tensor [1,3,224,224]",
-    );
+    let is_false_positive_no_motion = trigger_marker.as_deref() == Some("false_positive_no_motion");
 
-    // Require a loaded model. A missing/corrupt model must NOT masquerade as a
-    // real classification (the old fallback returned "raccoon"/mitigate for ANY
-    // JPEG) — fail loudly so a misconfigured KV Store is caught immediately.
-    let model = match *MODEL {
-        Some(ref m) => m,
-        None => {
-            eprintln!("[BACKEND ERROR] Inference model not loaded; returning 503.");
-            log_evt(
-                trace_id,
-                "infer",
-                "model",
-                "error",
-                "model not loaded -> 503 (fail-closed)",
-            );
-            return Ok(Response::from_status(StatusCode::SERVICE_UNAVAILABLE)
-                .with_body("Inference model not loaded"));
-        }
-    };
-
-    let infer_start = SystemTime::now();
-    let results = match model.run(tvec!(input_tensor.into())) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[BACKEND ERROR] Inference failed: {}", e);
-            log_evt(trace_id, "infer", "run", "error", &format!("{} -> 500", e));
-            return Ok(Response::from_status(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_body("Inference failed"));
-        }
-    };
-    let infer_ms = infer_start
-        .elapsed()
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0);
-
-    // Convert raw logits -> softmax probability -> critter-gated action.
-    let logits_view = results[0].to_plain_array_view::<f32>()?;
-    let logits: Vec<f32> = logits_view.iter().copied().collect();
-    let (species, confidence, action) = classify_logits(&logits);
-    log_evt(
-        trace_id,
-        "infer",
-        "classify",
-        "ok",
-        &format!(
-            "species={} confidence={:.4} action={} infer_ms={:.2}",
-            species, confidence, action, infer_ms
-        ),
-    );
-
-    // Rain veto (comfort optimization, FAIL-SAFE — can only ever suppress a spray).
-    // If the node's freshest telemetry says it's actively raining, a `mitigate` is
-    // downgraded to `none`: critters shelter in the rain, so spraying just wastes
-    // water. Reading telemetry here is best-effort and OFF the fail-closed heartbeat
-    // path (the evidence POST carries the 30 s budget). The authoritative fast path
-    // is still LOCAL on the node (it owns the rain gauge) — this edge veto is the
-    // backstop + what makes the dashboard show "held: rain".
-    let telemetry = read_latest_telemetry(gid, did);
-    let (action, reason) = if rain_should_suppress(action, &telemetry, now_ms()) {
+    let (species, confidence, action, reason) = if is_false_positive_no_motion {
         log_evt(
             trace_id,
             "evidence",
-            "rain_veto",
+            "bypass_ml",
             "ok",
-            "raining (fresh telemetry) -> suppress mitigate, action=none",
+            "false_positive_no_motion -> bypass preprocessing and inference",
         );
-        ("none", Some("rain".to_string()))
+        (
+            "none".to_string(),
+            0.0_f32,
+            "none",
+            Some("false positive (no motion detected)".to_string()),
+        )
     } else {
-        (action, None)
+        // Preprocess the JPEG image
+        let input_tensor = match preprocess_image(image_bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                log_evt(
+                    trace_id,
+                    "evidence",
+                    "preprocess",
+                    "error",
+                    &format!("{} -> 422", e),
+                );
+                return Ok(Response::from_status(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_body(format!("Image preprocessing failed: {}", e)));
+            }
+        };
+        log_evt(
+            trace_id,
+            "evidence",
+            "preprocess",
+            "ok",
+            "tensor [1,3,224,224]",
+        );
+
+        // Require a loaded model. A missing/corrupt model must NOT masquerade as a
+        // real classification (the old fallback returned "raccoon"/mitigate for ANY
+        // JPEG) — fail loudly so a misconfigured KV Store is caught immediately.
+        let model = match *MODEL {
+            Some(ref m) => m,
+            None => {
+                eprintln!("[BACKEND ERROR] Inference model not loaded; returning 503.");
+                log_evt(
+                    trace_id,
+                    "infer",
+                    "model",
+                    "error",
+                    "model not loaded -> 503 (fail-closed)",
+                );
+                return Ok(Response::from_status(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_body("Inference model not loaded"));
+            }
+        };
+
+        let infer_start = SystemTime::now();
+        let results = match model.run(tvec!(input_tensor.into())) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[BACKEND ERROR] Inference failed: {}", e);
+                log_evt(trace_id, "infer", "run", "error", &format!("{} -> 500", e));
+                return Ok(Response::from_status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_body("Inference failed"));
+            }
+        };
+        let infer_ms = infer_start
+            .elapsed()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+
+        // Convert raw logits -> softmax probability -> critter-gated action.
+        let logits_view = results[0].to_plain_array_view::<f32>()?;
+        let logits: Vec<f32> = logits_view.iter().copied().collect();
+        let (species, confidence, action) = classify_logits(&logits);
+        log_evt(
+            trace_id,
+            "infer",
+            "classify",
+            "ok",
+            &format!(
+                "species={} confidence={:.4} action={} infer_ms={:.2}",
+                species, confidence, action, infer_ms
+            ),
+        );
+
+        // Rain veto (comfort optimization, FAIL-SAFE — can only ever suppress a spray).
+        // If the node's freshest telemetry says it's actively raining, a `mitigate` is
+        // downgraded to `none`: critters shelter in the rain, so spraying just wastes
+        // water. Reading telemetry here is best-effort and OFF the fail-closed heartbeat
+        // path (the evidence POST carries the 30 s budget). The authoritative fast path
+        // is still LOCAL on the node (it owns the rain gauge) — this edge veto is the
+        // backstop + what makes the dashboard show "held: rain".
+        let telemetry = read_latest_telemetry(gid, did);
+        let (action, reason) = if rain_should_suppress(action, &telemetry, now_ms()) {
+            log_evt(
+                trace_id,
+                "evidence",
+                "rain_veto",
+                "ok",
+                "raining (fresh telemetry) -> suppress mitigate, action=none",
+            );
+            ("none", Some("rain".to_string()))
+        } else {
+            (action, None)
+        };
+
+        (species, confidence, action, reason)
     };
 
     // Per-event smart-Stop bookkeeping (RFC: three-mode + per-event abort). On a NEW
