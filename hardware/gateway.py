@@ -599,9 +599,11 @@ class Gateway:
             inputs["rain_active"],
         )
 
+        jpeg_direct = _extract_jpeg(body)
+
         camera_attached = True
         score = 0.0
-        if precheck is None:
+        if precheck is None and jpeg_direct is None:
             try:
                 score_resp = self.camd.motion_score(self.edge.device_id)
                 score = score_resp.get("score", 0.0)
@@ -613,7 +615,16 @@ class Gateway:
         edge_ok, edge_action, edge_reason = True, "none", None
 
         if precheck is None:
-            if not camera_attached:
+            if jpeg_direct is not None:
+                # Direct-Image Node
+                try:
+                    verdict = self.edge.post_evidence(jpeg_direct, trace_id, headers={"X-Trigger": "motion_verified"})
+                    edge_action = verdict.get("action", "none")
+                    edge_reason = verdict.get("reason")
+                except Exception as e:
+                    edge_ok = False
+                    print(f"[gateway] /motion direct image edge call failed: {e} -> fail-closed", flush=True)
+            elif not camera_attached:
                 # No camera attached: spray instantly! (fail-safe radar-only trigger)
                 edge_action = "mitigate"
                 edge_reason = "radar_only"

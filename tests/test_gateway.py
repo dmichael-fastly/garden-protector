@@ -246,12 +246,14 @@ class _StubCamd:
         return self.snapshot_bytes
 
 
-def _motion_body(scene_bytes=b"jpegbytes", raining=False):
-    return {
+def _motion_body(scene_bytes=None, raining=False):
+    body = {
         "bed": 1,
-        "jpeg_b64": base64.b64encode(scene_bytes).decode(),
         "telemetry": {"raining": raining},
     }
+    if scene_bytes is not None:
+        body["jpeg_b64"] = base64.b64encode(scene_bytes).decode()
+    return body
 
 
 def _gateway(edge, *, camd=None, **state_kw):
