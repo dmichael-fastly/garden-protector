@@ -22,6 +22,7 @@ Rather than sending heavy video feeds to expensive centralized cloud platforms o
 * **Dynamic Alarm Deletion Prompt:** When deleting all alarms in the admin dashboard, the confirmation dialog now clearly displays the exact garden name/identifier in single quotes (e.g., `Type the garden name 'backyard' to delete ALL alarms:`). This allows administrators to easily view and copy the identifier.
 * **Doppler Radar Sensor Connectivity:** Real-time logging, detection, and dashboard status tiles showing the Doppler radar connection status.
 * **Last Alarm Timestamp Tracking:** The dashboard and telemetry loops now actively track, persist, and display the precise timestamp of the last triggered alarm.
+* **Tapo C113 RTSP Camera Support:** Upgraded the camera capture daemon and streaming hardware client with first-class support for network-attached RTSP cameras (e.g., Tapo C113). Supports low-latency continuous RTSP streaming, automatic credential mapping via environment variables, frame stabilization, and robust active Fastly Service ID-specific auto-discovery on startup.
 
 ---
 
