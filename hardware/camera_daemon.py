@@ -64,7 +64,7 @@ try:
 except Exception:  # noqa: BLE001 — cv2 is optional (USB path only)
     OPENCV_AVAILABLE = False
 
-CAMERA_TYPES = ("camera_csi", "camera_usb")
+CAMERA_TYPES = ("camera_csi", "camera_usb", "camera_rtsp")
 SOI = b"\xff\xd8"  # JPEG start-of-image
 EOI = b"\xff\xd9"  # JPEG end-of-image
 
@@ -131,7 +131,8 @@ def device_source(dev):
     """Map a registry device dict to a capture SOURCE token (parity with
     :func:`camera_pusher.make_camera`): ``camera_csi`` -> ``ribbon``;
     ``camera_usb`` -> ``usb:/dev/videoN`` (node parsed from id/name, default
-    ``/dev/video1``). Raises for a non-camera type."""
+    ``/dev/video1``); ``camera_rtsp`` -> ``rtsp://...`` (resolved from env).
+    Raises for a non-camera type."""
     t = (dev.get("type") or "").strip()
     if t == "camera_csi":
         return "ribbon"
@@ -142,6 +143,17 @@ def device_source(dev):
             or "/dev/video1"
         )
         return f"usb:{node}"
+    if t == "camera_rtsp":
+        dev_id = dev.get("device_id", "camera")
+        env_key = f"GP_CAMERA_SOURCE_{dev_id.upper().replace('-', '_')}"
+        env_val = os.environ.get(env_key) or os.environ.get("GP_CAMERA_RTSP_URL")
+        if env_val:
+            return env_val
+        placeholder = "rtsp://10.0.0.53:554/stream1"
+        _log(f"WARNING: {dev_id} has no configured RTSP source. "
+             f"Define '{env_key}' in your environment or use '--camera {dev_id}=rtsp://...' "
+             f"to set the stream URL. Defaulting to: {placeholder}")
+        return placeholder
     raise ValueError(f"device {dev.get('device_id')!r} is not a camera (type={t!r})")
 
 
@@ -384,6 +396,44 @@ class USBStream:
             cap.release()
 
 
+class RTSPStream:
+    """RTSP network camera as a continuous stream via OpenCV ``VideoCapture`` kept open."""
+
+    def __init__(self, *, url, width, height, fps):
+        self.url, self.width, self.height, self.fps = url, width, height, fps
+
+    def frames(self, stop_evt):
+        if not OPENCV_AVAILABLE:
+            raise RuntimeError("OpenCV (cv2) is required for the RTSP network stream")
+        # Do not specify CAP_V4L2 for network streams! Let OpenCV select the default (FFMPEG).
+        cap = cv2.VideoCapture(self.url)
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"could not open RTSP network stream {self.url}")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        period = 1.0 / max(1, self.fps)
+        try:
+            while not stop_evt.is_set():
+                t0 = time.time()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    stop_evt.wait(0.1)
+                    continue
+                # Manually resize if the RTSP source ignored the CAP_PROP dimensions
+                h, w = frame.shape[:2]
+                if w != self.width or h != self.height:
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+                ok2, enc = cv2.imencode(".jpg", frame)
+                if ok2:
+                    yield enc.tobytes()
+                slack = period - (time.time() - t0)
+                if slack > 0:
+                    stop_evt.wait(slack)
+        finally:
+            cap.release()
+
+
 class MockStream:
     """A fixed JPEG served on a timer — for tests / no-hardware smoke runs."""
 
@@ -402,7 +452,7 @@ class MockStream:
 def make_stream(
     source, *, width, height, fps, mock_fixture="tests/fixtures/raccoon.jpg"
 ):
-    """Resolve a SOURCE token (``ribbon`` | ``usb[:/dev/videoN]`` | ``mock[:path]``)
+    """Resolve a SOURCE token (``ribbon`` | ``usb[:/dev/videoN]`` | ``rtsp://...`` | ``mock[:path]``)
     to a continuous stream — the streaming counterpart of
     :func:`camera_pusher.make_camera`."""
     src = (source or "").strip()
@@ -411,6 +461,8 @@ def make_stream(
     if src == "usb" or src.startswith("usb:"):
         device = src.split(":", 1)[1] if ":" in src else "/dev/video1"
         return USBStream(device=device, width=width, height=height, fps=fps)
+    if src.startswith("rtsp://"):
+        return RTSPStream(url=src, width=width, height=height, fps=fps)
     if src == "mock":
         return MockStream(path=mock_fixture, fps=fps)
     if src.startswith("mock:"):
@@ -1140,9 +1192,15 @@ def serve(
 # ---------------------------------------------------------------------------
 
 
-def load_registry_mirror(configs_dir):
+def load_registry_mirror(configs_dir, service_id=None):
     """Load the authoritative local registry mirror (``configs/*-registry.json``).
     Returns ``{}`` if none is present (un-provisioned Pi)."""
+    if service_id:
+        p = os.path.join(configs_dir, f"{service_id}-registry.json")
+        try:
+            return json.loads(open(p, encoding="utf-8").read())
+        except (OSError, ValueError):
+            pass
     for p in sorted(glob.glob(os.path.join(configs_dir, "*-registry.json"))):
         try:
             return json.loads(open(p, encoding="utf-8").read())
@@ -1161,8 +1219,9 @@ def auto_config(configs_dir):
     backend = env.get("GP_BACKEND", "").rstrip("/")
     token = env.get("GP_GARDEN_TOKEN") or (pc.get_secret("garden_token") or "")
     node = env.get("GP_NODE_ID") or socket.gethostname() or "pi-01"
+    service_id = (pc.load().get("fastly") or {}).get("service_id")
     cameras = (
-        discover_cameras(load_registry_mirror(configs_dir), garden) if garden else []
+        discover_cameras(load_registry_mirror(configs_dir, service_id), garden) if garden else []
     )
     return garden, backend, token, node, cameras
 

@@ -166,6 +166,48 @@ class USBCamera(CameraSource):
                 os.remove(tmp_name)
 
 
+class RTSPCamera(CameraSource):
+    """Network-attached IP camera capturing via OpenCV over RTSP."""
+    def __init__(self, url, width=640, height=480, quality=None):
+        self.url = url
+        self.width = width
+        self.height = height
+        self.quality = quality  # JPEG quality 0-100; None -> encoder default
+
+    @telemetry.traced("camera", "capture.rtsp")
+    def capture_image(self) -> bytes:
+        if not OPENCV_AVAILABLE:
+            raise RuntimeError("OpenCV (cv2) is required for RTSPCamera")
+        try:
+            # Let OpenCV choose the default network backend (e.g. FFMPEG) by not specifying CAP_V4L2!
+            cap = cv2.VideoCapture(self.url)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                # Discard first few frames to flush buffer / auto-exposure
+                for _ in range(3):
+                    cap.read()
+                ret, frame = cap.read()
+                cap.release()
+                if ret and frame is not None:
+                    # Manually resize if the RTSP source ignored the CAP_PROP dimensions
+                    h, w = frame.shape[:2]
+                    if w != self.width or h != self.height:
+                        frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+                    enc_params = ([int(cv2.IMWRITE_JPEG_QUALITY), int(self.quality)]
+                                  if self.quality else [])
+                    _, encoded_img = cv2.imencode(".jpg", frame, enc_params)
+                    return encoded_img.tobytes()
+                else:
+                    raise RuntimeError(f"Opened RTSP stream {self.url} but failed to read a frame.")
+            else:
+                cap.release()
+                raise RuntimeError(f"OpenCV could not open RTSP stream {self.url}")
+        except Exception as e:
+            print(f"[CAMERA-RTSP] Capture failed: {e}")
+            raise
+
+
 class StreamCamera(CameraSource):
     """Captures evidence from an already-running OpenCV motion stream.
 

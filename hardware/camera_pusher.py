@@ -101,13 +101,15 @@ def make_camera(source, *, width=640, height=480, quality=None):
     if src == "usb" or src.startswith("usb:"):
         device = src.split(":", 1)[1] if ":" in src else "/dev/video1"
         return _client.USBCamera(device=device, width=width, height=height, quality=quality)
+    if src.startswith("rtsp://"):
+        return _client.RTSPCamera(url=src, width=width, height=height, quality=quality)
     if src == "mock":
         return _client.MockCamera()
     if src.startswith("mock:"):
         return _FileCamera(src.split(":", 1)[1])
     raise ValueError(
         f"unknown camera source {source!r} "
-        "(want ribbon | csi | usb[:/dev/videoN] | mock[:/path.jpg])"
+        "(want ribbon | csi | usb[:/dev/videoN] | rtsp://... | mock[:/path.jpg])"
     )
 
 

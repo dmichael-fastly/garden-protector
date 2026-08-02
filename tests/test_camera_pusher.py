@@ -12,7 +12,7 @@ import pytest
 import responses
 
 from hardware import camera_pusher
-from hardware.client import MockCamera, RibbonCamera, USBCamera
+from hardware.client import MockCamera, RibbonCamera, USBCamera, RTSPCamera
 
 FIXTURE = os.path.join("tests", "fixtures", "raccoon.jpg")
 
@@ -51,8 +51,10 @@ def test_make_camera_threads_quality_and_size():
 
 
 def test_make_camera_unknown():
+    rtsp = camera_pusher.make_camera("rtsp://nope")
+    assert isinstance(rtsp, RTSPCamera) and rtsp.url == "rtsp://nope"
     with pytest.raises(ValueError):
-        camera_pusher.make_camera("rtsp://nope")
+        camera_pusher.make_camera("unknown_camera_source")
 
 
 # --- header / wire contract -------------------------------------------------

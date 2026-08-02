@@ -118,8 +118,10 @@ def test_make_stream_types():
     assert isinstance(usb, cd.USBStream) and usb.device == "/dev/video4"
     mock = cd.make_stream("mock:" + FIXTURE, width=1, height=1, fps=5)
     assert isinstance(mock, cd.MockStream)
+    rtsp = cd.make_stream("rtsp://nope", width=640, height=480, fps=10)
+    assert isinstance(rtsp, cd.RTSPStream) and rtsp.url == "rtsp://nope"
     with pytest.raises(ValueError):
-        cd.make_stream("rtsp://nope", width=1, height=1, fps=1)
+        cd.make_stream("unknown_source", width=1, height=1, fps=1)
 
 
 def test_mock_stream_yields_fixture_bytes_until_stopped():
