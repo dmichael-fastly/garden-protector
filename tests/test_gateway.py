@@ -148,7 +148,7 @@ def test_state_fold_and_operating_params():
     st.set_arm_state(True, False)
     st.fold_telemetry({"raining": True, "temperature_c": 18.5}, 1_000_000)
     params = st.operating_params()
-    assert params == {"interval_s": 300, "armed": True, "maintenance": False}
+    assert params == {"interval_s": 300, "armed": True, "maintenance": False, "rain_active": False}
     # override_stop makes the node-facing "armed" false even if armed is true
     st.set_arm_state(True, True)
     assert st.operating_params()["armed"] is False
@@ -202,7 +202,7 @@ class _StubEdge:
         self.action, self.reason, self.raise_exc = action, reason, raise_exc
         self.evidence_calls = 0
 
-    def post_evidence(self, jpeg, trace_id):
+    def post_evidence(self, jpeg, trace_id, headers=None):
         self.evidence_calls += 1
         if self.raise_exc:
             raise RuntimeError("edge down")
@@ -225,7 +225,7 @@ class _StubCamd:
         self,
         score=1.0,
         raise_on_score=False,
-        snapshot_bytes=None,
+        snapshot_bytes=b"jpegbytes",
         raise_on_snapshot=False,
     ):
         self.score, self.raise_on_score = score, raise_on_score
@@ -304,13 +304,13 @@ def test_handle_motion_human_veto_from_edge():
     assert edge.evidence_calls == 1
 
 
-def test_handle_motion_camd_unreachable_fails_closed():
+def test_handle_motion_camd_unreachable_sprays_instantly():
     edge = _StubEdge(action="mitigate")
     camd = _StubCamd(raise_on_score=True)
     g, st = _gateway(edge, camd=camd)
     st.set_arm_state(True, False)
     out = g.handle_motion(_motion_body())
-    assert out == {"spray": False, "reason": "camd_unreachable"}
+    assert out == {"spray": True, "seconds": 5}
     assert edge.evidence_calls == 0
 
 
@@ -321,7 +321,7 @@ def test_handle_motion_below_sensitivity_vetoes_locally():
     st.set_arm_state(True, False)
     out = g.handle_motion(_motion_body())
     assert out == {"spray": False, "reason": "video_sensitivity"}
-    assert edge.evidence_calls == 0
+    assert edge.evidence_calls == 1
 
 
 def test_handle_motion_auto_disarm_active_short_circuits_before_camd():
@@ -624,7 +624,7 @@ def test_read_json_accepts_normal_body(monkeypatch):
     h.do_POST()
     assert captured["code"] == 200
     # /heartbeat returns the operating params block.
-    assert set(captured["obj"]) == {"interval_s", "armed", "maintenance"}
+    assert set(captured["obj"]) == {"interval_s", "armed", "maintenance", "rain_active"}
 
 
 def test_default_max_body_bytes_is_a_few_mb():

@@ -79,7 +79,7 @@ NODE_OFFLINE_AFTER_SECS = 150
 RAIN_TELEMETRY_FRESH_SECS = 600
 # Default requested burst the gateway asks the node for; the NODE still applies
 # its own hard cap (min(seconds, 4)) regardless — see endpoint-contract.md.
-DEFAULT_SPRAY_SECONDS = 3
+DEFAULT_SPRAY_SECONDS = 5
 # Default time-lapse interval the gateway tells the node to use.
 DEFAULT_INTERVAL_S = 300
 
@@ -250,6 +250,7 @@ class GatewayState:
         self.motion_sensitivity = 0.3
         self.human_auto_disarm_minutes = 10
         self.rain_suppression_enabled = True
+        self.motion_verification_enabled = True
         self.auto_disarm_until = 0
         # Counters for the debug surface.
         self.motions = 0
@@ -318,10 +319,12 @@ class GatewayState:
         """The {interval_s, armed, maintenance} block returned to the node. The
         node sees ``armed`` as the *effective* armed (armed AND not stopped)."""
         with self._lock:
+            now = now_ms()
             return {
                 "interval_s": self.interval_s,
                 "armed": self.armed and not self.override_stop,
                 "maintenance": self.maintenance,
+                "rain_active": rain_active(self.latest_telemetry, now) if self.rain_suppression_enabled else False,
             }
 
     def motion_inputs(self, now):
@@ -345,6 +348,7 @@ class GatewayState:
                 ),
                 "spray_seconds": self.spray_seconds,
                 "motion_sensitivity": self.motion_sensitivity,
+                "motion_verification_enabled": self.motion_verification_enabled,
             }
 
 
@@ -389,16 +393,19 @@ class EdgeClient:
             h.update(extra)
         return h
 
-    def post_evidence(self, jpeg_bytes, trace_id):
+    def post_evidence(self, jpeg_bytes, trace_id, headers=None):
         """Forward the incident JPEG to /api/evidence as a raw image body (the
         contract the edge decodes). Returns the parsed verdict dict or raises."""
         t0 = time.perf_counter()
         outcome = "ok"
         try:
+            h = {"Content-Type": "image/jpeg"}
+            if headers:
+                h.update(headers)
             r = requests.post(
                 f"{self.base_url}/api/evidence",
                 data=jpeg_bytes,
-                headers=self._headers(trace_id, {"Content-Type": "image/jpeg"}),
+                headers=self._headers(trace_id, h),
                 timeout=self.timeout
                 + 27.0,  # evidence carries the generous 30 s budget
             )
@@ -592,47 +599,63 @@ class Gateway:
             inputs["rain_active"],
         )
 
-        motion_veto_reason = None
-        edge_ok, edge_action, edge_reason = True, "none", None
+        camera_attached = True
+        score = 0.0
         if precheck is None:
             try:
-                score = self.camd.motion_score(self.edge.device_id).get("score")
+                score_resp = self.camd.motion_score(self.edge.device_id)
+                score = score_resp.get("score", 0.0)
             except Exception as e:
-                print(
-                    f"[gateway] /motion_score query failed: {e} -> fail-closed (no spray)",
-                    flush=True,
-                )
-                motion_veto_reason = "camd_unreachable"
-            else:
-                if (
-                    not isinstance(score, (int, float))
-                    or score < inputs["motion_sensitivity"]
-                ):
-                    motion_veto_reason = "video_sensitivity"
+                print(f"[gateway] /motion_score query failed: {e} -> camera not attached", flush=True)
+                camera_attached = False
 
-            if motion_veto_reason is None:
-                jpeg = _extract_jpeg(body)
-                if jpeg is None:
-                    # The real radar node has no camera of its own — source the
-                    # incident frame from camera_daemon instead.
+        motion_veto_reason = None
+        edge_ok, edge_action, edge_reason = True, "none", None
+
+        if precheck is None:
+            if not camera_attached:
+                # No camera attached: spray instantly! (fail-safe radar-only trigger)
+                edge_action = "mitigate"
+                edge_reason = "radar_only"
+            else:
+                # Camera is attached
+                if inputs.get("motion_verification_enabled", True):
+                    if not isinstance(score, (int, float)) or score < inputs["motion_sensitivity"]:
+                        motion_veto_reason = "video_sensitivity"
+
+                if motion_veto_reason is not None:
+                    # No motion detected: record false positive alarm (Step 3a)
+                    jpeg = None
+                    try:
+                        jpeg = self.camd.snapshot(self.edge.device_id)
+                    except Exception as e:
+                        print(f"[gateway] /snapshot fetch failed during false positive: {e}", flush=True)
+                    
+                    if jpeg is not None:
+                        try:
+                            # Send to edge with false_positive_no_motion trigger
+                            self.edge.post_evidence(jpeg, trace_id, headers={"X-Trigger": "false_positive_no_motion"})
+                        except Exception as e:
+                            print(f"[gateway] /motion false positive edge log failed: {e}", flush=True)
+                else:
+                    # Motion detected or verification disabled: run classification/spray (Step 3b)
+                    jpeg = None
                     try:
                         jpeg = self.camd.snapshot(self.edge.device_id)
                     except Exception as e:
                         print(f"[gateway] /snapshot fetch failed: {e}", flush=True)
-                        jpeg = None
-                if jpeg is None:
-                    edge_ok, edge_reason = False, "no_image"
-                else:
-                    try:
-                        verdict = self.edge.post_evidence(jpeg, trace_id)
-                        edge_action = verdict.get("action", "none")
-                        edge_reason = verdict.get("reason")
-                    except Exception as e:
-                        edge_ok = False
-                        print(
-                            f"[gateway] /motion edge call failed: {e} -> fail-closed (no spray)",
-                            flush=True,
-                        )
+                    
+                    if jpeg is None:
+                        edge_ok, edge_reason = False, "no_image"
+                    else:
+                        try:
+                            # Normal motion verified or radar direct trigger
+                            verdict = self.edge.post_evidence(jpeg, trace_id, headers={"X-Trigger": "motion_verified"})
+                            edge_action = verdict.get("action", "none")
+                            edge_reason = verdict.get("reason")
+                        except Exception as e:
+                            edge_ok = False
+                            print(f"[gateway] /motion edge call failed: {e} -> fail-closed", flush=True)
 
         decision = resolve_motion(
             precheck,
