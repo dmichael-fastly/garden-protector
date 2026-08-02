@@ -618,7 +618,7 @@ class Gateway:
             if jpeg_direct is not None:
                 # Direct-Image Node
                 try:
-                    verdict = self.edge.post_evidence(jpeg_direct, trace_id, headers={"X-Trigger": "motion_verified"})
+                    verdict = self.edge.post_evidence(jpeg_direct, trace_id, headers={_cg.HEADER_TRIGGER: "motion_verified"})
                     edge_action = verdict.get("action", "none")
                     edge_reason = verdict.get("reason")
                 except Exception as e:
@@ -645,7 +645,7 @@ class Gateway:
                     if jpeg is not None:
                         try:
                             # Send to edge with false_positive_no_motion trigger
-                            self.edge.post_evidence(jpeg, trace_id, headers={"X-Trigger": "false_positive_no_motion"})
+                            self.edge.post_evidence(jpeg, trace_id, headers={_cg.HEADER_TRIGGER: "false_positive_no_motion"})
                         except Exception as e:
                             print(f"[gateway] /motion false positive edge log failed: {e}", flush=True)
                 else:
@@ -661,7 +661,7 @@ class Gateway:
                     else:
                         try:
                             # Normal motion verified or radar direct trigger
-                            verdict = self.edge.post_evidence(jpeg, trace_id, headers={"X-Trigger": "motion_verified"})
+                            verdict = self.edge.post_evidence(jpeg, trace_id, headers={_cg.HEADER_TRIGGER: "motion_verified"})
                             edge_action = verdict.get("action", "none")
                             edge_reason = verdict.get("reason")
                         except Exception as e:
