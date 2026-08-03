@@ -63,11 +63,13 @@ hooks: ## Install the tracked git hooks (pre-commit gitleaks scan of staged chan
 	git config core.hooksPath .githooks
 	@echo "✓ git hooks installed (core.hooksPath=.githooks)"
 
+PYTHON ?= python3
+
 test-rust: ## Rust unit tests (native target, debug — faster compile; build-check covers the release wasm)
 	cd backend && $(CARGO_PATH) cargo test
 
 test-py: ## Python tests (provision + hardware + simulation e2e)
-	python3 -m pytest -q
+	PYTHONPATH=. $(PYTHON) -m pytest -q
 
 build: ## Build the Compute wasm and stage it at backend/bin/main.wasm
 	cd backend && $(CARGO_PATH) cargo build --release --target wasm32-wasip1
