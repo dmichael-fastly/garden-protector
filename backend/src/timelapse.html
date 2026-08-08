@@ -243,8 +243,10 @@
 
     function getNeededKeys(fromStep) {
       const keys = [];
-      // Bounded sliding window: preload current frame and next 10 frames
-      for (let s = fromStep; s < Math.min(fromStep + 10, timeline.length); s++) {
+      // Generous sliding window: keep 5 frames behind for instant rewind, buffer 100 frames ahead
+      const start = Math.max(0, fromStep - 5);
+      const end = Math.min(fromStep + 100, timeline.length);
+      for (let s = start; s < end; s++) {
         const ts = timeline[s];
         boxes.forEach((b) => {
           const ev = frameAt(b.frames, ts);
