@@ -270,8 +270,7 @@
       // Group frames by camera; honor the roster order, fall back to whatever's in the data.
       const byDev = {};
       res.events.forEach((e) => { (byDev[e.device] = byDev[e.device] || []).push(e); });
-      let camIds = $("tl-cam").value ? [$("tl-cam").value] : Object.keys(camNameById);
-      if (!camIds.length) camIds = Object.keys(byDev);
+      let camIds = $("tl-cam").value ? [$("tl-cam").value] : Array.from(new Set([...Object.keys(camNameById), ...Object.keys(byDev)]));
       camIds = camIds.filter((id) => (byDev[id] || []).length);   // only cameras with photos in range
 
       if (!camIds.length) {
@@ -376,44 +375,54 @@
     }
 
     async function init() {
-      fillFps($("tl-fps"), DEFAULT_FPS);
-      if (params.get("action")) $("tl-type").value = params.get("action");
-      await loadCameras();
-      populateCamSelect();
-      dayList = await GP.archive.days();
-      const from = $("tl-from"), to = $("tl-to");
-      if (dayList.length) {
-        from.min = to.min = dayList[dayList.length - 1];
-        from.max = to.max = dayList[0];
-        from.value = params.get("from") || dayList[0];
-        to.value = params.get("to") || dayList[0];
-      } else {
-        from.value = params.get("from") || ""; to.value = params.get("to") || "";
+      try {
+        console.log("init() started");
+        fillFps($("tl-fps"), DEFAULT_FPS);
+        if (params.get("action")) $("tl-type").value = params.get("action");
+        await loadCameras();
+        console.log("loadCameras() finished");
+        populateCamSelect();
+        console.log("populateCamSelect() finished");
+        dayList = await GP.archive.days();
+        console.log("GP.archive.days() resolved to:", dayList);
+        const from = $("tl-from"), to = $("tl-to");
+        if (dayList.length) {
+          from.min = to.min = dayList[dayList.length - 1];
+          from.max = to.max = dayList[0];
+          from.value = params.get("from") || dayList[0];
+          to.value = params.get("to") || dayList[0];
+        } else {
+          from.value = params.get("from") || ""; to.value = params.get("to") || "";
+        }
+        // transport wiring (single, shared)
+        $("tl-play").addEventListener("click", togglePlay);
+        $("tl-prev").innerHTML = GP.svgUse("gp-step");
+        $("tl-next").innerHTML = GP.svgUse("gp-step");
+        $("tl-prev").addEventListener("click", () => { stopPlay(); setStep(step - 1); });
+        $("tl-next").addEventListener("click", () => { stopPlay(); setStep(step + 1); });
+        $("tl-scrub").addEventListener("input", () => { stopPlay(); setStep(Number($("tl-scrub").value)); });
+        $("tl-fps").addEventListener("change", () => { if (playing) { clearTimeout(timer); tick(); } });
+        $("tl-cam").addEventListener("change", () => loadAll(true));
+        $("tl-type").addEventListener("change", () => loadAll(true));
+        from.addEventListener("change", () => { if (to.value && from.value > to.value) to.value = from.value; loadAll(true); });
+        to.addEventListener("change", () => { if (from.value && to.value < from.value) from.value = to.value; loadAll(true); });
+        document.addEventListener("keydown", (e) => {
+          if (e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+          if (e.key === " ") { e.preventDefault(); togglePlay(); }
+          else if (e.key === "ArrowLeft") { stopPlay(); setStep(step - 1); }
+          else if (e.key === "ArrowRight") { stopPlay(); setStep(step + 1); }
+        });
+        if (!VIEW_ONLY) {
+          $("tl-export").style.display = "flex";
+          fillFps($("tl-efps"), DEFAULT_FPS);
+          $("tl-gen").addEventListener("click", generate);
+        }
+        console.log("Calling loadAll(true)");
+        loadAll(true);
+        console.log("init() successfully completed");
+      } catch (e) {
+        console.error("EXCEPTION IN init():", e, e.stack);
       }
-      // transport wiring (single, shared)
-      $("tl-play").addEventListener("click", togglePlay);
-      $("tl-prev").innerHTML = GP.svgUse("gp-step");
-      $("tl-next").innerHTML = GP.svgUse("gp-step");
-      $("tl-prev").addEventListener("click", () => { stopPlay(); setStep(step - 1); });
-      $("tl-next").addEventListener("click", () => { stopPlay(); setStep(step + 1); });
-      $("tl-scrub").addEventListener("input", () => { stopPlay(); setStep(Number($("tl-scrub").value)); });
-      $("tl-fps").addEventListener("change", () => { if (playing) { clearTimeout(timer); tick(); } });
-      $("tl-cam").addEventListener("change", () => loadAll(true));
-      $("tl-type").addEventListener("change", () => loadAll(true));
-      from.addEventListener("change", () => { if (to.value && from.value > to.value) to.value = from.value; loadAll(true); });
-      to.addEventListener("change", () => { if (from.value && to.value < from.value) from.value = to.value; loadAll(true); });
-      document.addEventListener("keydown", (e) => {
-        if (e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
-        if (e.key === " ") { e.preventDefault(); togglePlay(); }
-        else if (e.key === "ArrowLeft") { stopPlay(); setStep(step - 1); }
-        else if (e.key === "ArrowRight") { stopPlay(); setStep(step + 1); }
-      });
-      if (!VIEW_ONLY) {
-        $("tl-export").style.display = "flex";
-        fillFps($("tl-efps"), DEFAULT_FPS);
-        $("tl-gen").addEventListener("click", generate);
-      }
-      loadAll(true);
     }
     init();
   </script>
