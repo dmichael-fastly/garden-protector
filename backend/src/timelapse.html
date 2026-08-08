@@ -149,6 +149,7 @@
     let step = 0, playing = false, timer = null;
     let dayList = [];
     const camNameById = {};
+    const preloadedKeys = new Set();
 
     function fps() { return Number($("tl-fps").value) || DEFAULT_FPS; }
     function fillFps(sel, def) {
@@ -191,7 +192,7 @@
           '<div class="tl-ph">waiting…</div>' +
         '</div>';
       return {
-        cam, el, frames: [],
+        cam, el, frames: [], currentKey: null,
         img: el.querySelector("img"), overlay: el.querySelector(".tl-overlay"),
         a: el.querySelector(".tl-overlay .a"), t: el.querySelector(".tl-overlay .t"),
         detail: el.querySelector(".tl-detail"), ph: el.querySelector(".tl-ph"),
@@ -208,10 +209,20 @@
     function renderBox(b, ts) {
       const ev = frameAt(b.frames, ts);
       if (!ev) {                       // this camera had no photo yet at this moment
-        b.img.style.display = "none"; b.overlay.style.display = "none"; b.detail.style.display = "none";
-        b.ph.style.display = "block"; b.ph.textContent = b.frames.length ? "no photo yet" : "no photos in range";
+        if (b.currentKey !== null) {
+          b.currentKey = null;
+          b.img.style.display = "none"; b.overlay.style.display = "none"; b.detail.style.display = "none";
+          b.ph.style.display = "block"; b.ph.textContent = b.frames.length ? "no photo yet" : "no photos in range";
+        }
         return;
       }
+
+      // Prevent redundant DOM updates, layout thrashing, and image re-renders
+      if (b.currentKey === ev.key) {
+        return;
+      }
+      b.currentKey = ev.key;
+
       b.img.src = GP.archive.imageUrl(ev.key); b.img.style.display = "block"; b.ph.style.display = "none";
       b.a.className = "a " + GP.archive.type(ev); b.a.innerHTML = GP.archive.icon(ev) + " " + esc(GP.archive.caption(ev));
       b.t.textContent = GP.archive.localDate(ev) + " · " + GP.archive.localTime(ev);
@@ -229,9 +240,17 @@
       preload(step + 1);
     }
     function preload(from) {
-      for (let s = from; s < Math.min(from + 3, timeline.length); s++) {
+      // Preload next 5 unique keys to optimize browser rendering during playback
+      for (let s = from; s < Math.min(from + 5, timeline.length); s++) {
         const ts = timeline[s];
-        boxes.forEach((b) => { const ev = frameAt(b.frames, ts); if (ev) { const im = new Image(); im.src = GP.archive.imageUrl(ev.key); } });
+        boxes.forEach((b) => {
+          const ev = frameAt(b.frames, ts);
+          if (ev && !preloadedKeys.has(ev.key)) {
+            preloadedKeys.add(ev.key);
+            const im = new Image();
+            im.src = GP.archive.imageUrl(ev.key);
+          }
+        });
       }
     }
 
@@ -259,6 +278,7 @@
       stopPlay();
       $("tl-transport").style.display = "none";
       $("tl-grid").innerHTML = ""; boxes = []; timeline = [];
+      preloadedKeys.clear();
       $("tl-msg").style.display = "block"; $("tl-msg").textContent = "Loading…";
 
       const res = await GP.archive.fetchRange({
