@@ -149,7 +149,8 @@
     let step = 0, playing = false, timer = null;
     let dayList = [];
     const camNameById = {};
-    const preloadCache = new Map();
+    const activePreloads = new Map();
+    let loadGeneration = 0;
 
     function fps() { return Number($("tl-fps").value) || DEFAULT_FPS; }
     function fillFps(sel, def) {
@@ -206,6 +207,65 @@
       return ans >= 0 ? frames[ans] : null;
     }
 
+    // ---------- active preloads via abortable fetch & object URLs ----------
+    function preloadKey(key) {
+      if (activePreloads.has(key)) return;
+
+      const controller = new AbortController();
+      const entry = { controller, state: "loading", objectUrl: null };
+      activePreloads.set(key, entry);
+
+      fetch(GP.archive.imageUrl(key), { signal: controller.signal })
+        .then((r) => { if (!r.ok) throw new Error("status " + r.status); return r.blob(); })
+        .then((blob) => {
+          entry.objectUrl = URL.createObjectURL(blob);
+          entry.state = "loaded";
+          document.dispatchEvent(new CustomEvent("gp:keyloaded", { detail: { key, objectUrl: entry.objectUrl } }));
+        })
+        .catch((e) => {
+          if (e.name !== "AbortError") {
+            console.warn("Preload error for key", key, e);
+            entry.state = "error";
+          }
+        });
+    }
+
+    function prunePreloads(neededKeys) {
+      const needed = new Set(neededKeys);
+      for (const [k, e] of activePreloads.entries()) {
+        if (!needed.has(k)) {
+          if (e.state === "loading") e.controller.abort();
+          else if (e.state === "loaded" && e.objectUrl) URL.revokeObjectURL(e.objectUrl);
+          activePreloads.delete(k);
+        }
+      }
+    }
+
+    function getNeededKeys(fromStep) {
+      const keys = [];
+      // Bounded sliding window: preload current frame and next 10 frames
+      for (let s = fromStep; s < Math.min(fromStep + 10, timeline.length); s++) {
+        const ts = timeline[s];
+        boxes.forEach((b) => {
+          const ev = frameAt(b.frames, ts);
+          if (ev) keys.push(ev.key);
+        });
+      }
+      return keys;
+    }
+
+    // Reactively update viewport frames when lazy downloads resolve in the background
+    document.addEventListener("gp:keyloaded", (e) => {
+      const ts = timeline[step];
+      if (ts == null) return;
+      boxes.forEach((b) => {
+        const ev = frameAt(b.frames, ts);
+        if (ev && ev.key === e.detail.key) {
+          renderBox(b, ts);
+        }
+      });
+    });
+
     function renderBox(b, ts) {
       const ev = frameAt(b.frames, ts);
       if (!ev) {                       // this camera had no photo yet at this moment
@@ -222,60 +282,32 @@
         return;
       }
 
-      const cachedImg = preloadCache.get(ev.key);
-      if (cachedImg) {
-        if (cachedImg.complete) {
-          // Fully loaded in memory! Draw instantly.
-          b.currentKey = ev.key;
-          b.img.src = cachedImg.src; b.img.style.display = "block"; b.ph.style.display = "none";
-          b.a.className = "a " + GP.archive.type(ev); b.a.innerHTML = GP.archive.icon(ev) + " " + esc(GP.archive.caption(ev));
-          b.t.textContent = GP.archive.localDate(ev) + " · " + GP.archive.localTime(ev);
-          b.detail.href = "/event?key=" + encodeURIComponent(ev.key);
-          b.detail.innerHTML = GP.svgUse("gp-info") + " details";
-          b.detail.style.display = "inline-flex";
-          b.overlay.style.display = "block";
-        } else {
-          // Still loading in background. Do NOT set .src on the live element to avoid network queue choking.
-          // Attach a one-shot listener to draw it the moment it finishes downloading (if still on this step).
-          cachedImg.addEventListener("load", () => {
-            if (step < timeline.length && timeline[step] === ts) {
-              renderBox(b, ts);
-            }
-          }, { once: true });
-        }
+      const entry = activePreloads.get(ev.key);
+      if (entry && entry.state === "loaded" && entry.objectUrl) {
+        b.currentKey = ev.key;
+        b.img.src = entry.objectUrl; b.img.style.display = "block"; b.ph.style.display = "none";
+        b.a.className = "a " + GP.archive.type(ev); b.a.innerHTML = GP.archive.icon(ev) + " " + esc(GP.archive.caption(ev));
+        b.t.textContent = GP.archive.localDate(ev) + " · " + GP.archive.localTime(ev);
+        b.detail.href = "/event?key=" + encodeURIComponent(ev.key);
+        b.detail.innerHTML = GP.svgUse("gp-info") + " details";
+        b.detail.style.display = "inline-flex";
+        b.overlay.style.display = "block";
       } else {
-        // Not in preload cache (e.g. scrubber dragged). Load and register it.
-        const im = new Image();
-        im.src = GP.archive.imageUrl(ev.key);
-        preloadCache.set(ev.key, im);
-        im.addEventListener("load", () => {
-          if (step < timeline.length && timeline[step] === ts) {
-            renderBox(b, ts);
-          }
-        }, { once: true });
+        // Not loaded yet. Keep displaying current photo until the keyloaded event fires.
       }
     }
 
     function renderStep() {
       const ts = timeline[step]; if (ts == null) return;
+
+      // Start preloading upcoming keys in sliding window and prune everything else
+      const needed = getNeededKeys(step);
+      needed.forEach(preloadKey);
+      prunePreloads(needed);
+
       boxes.forEach((b) => renderBox(b, ts));
       $("tl-clock").textContent = (step + 1) + " / " + timeline.length + " · " + stampLabel(ts);
       $("tl-scrub").value = String(step);
-      preload(step + 1);
-    }
-    function preload(from) {
-      // Preload next 15 unique keys to optimize browser rendering and buffer playback
-      for (let s = from; s < Math.min(from + 15, timeline.length); s++) {
-        const ts = timeline[s];
-        boxes.forEach((b) => {
-          const ev = frameAt(b.frames, ts);
-          if (ev && !preloadCache.has(ev.key)) {
-            const im = new Image();
-            im.src = GP.archive.imageUrl(ev.key);
-            preloadCache.set(ev.key, im);
-          }
-        });
-      }
     }
 
     function stopPlay() { playing = false; if (timer) { clearTimeout(timer); timer = null; }
@@ -284,23 +316,28 @@
       if (!timeline.length) return;
       if (step >= timeline.length - 1) step = 0;
       playing = true;
-      $("tl-play").innerHTML = GP.svgUse("gp-stop") + " Pause"; $("tl-play").className = "btn btn-warning btn-sm"; tick();
+      $("tl-play").innerHTML = GP.svgUse("gp-stop") + " Pause"; $("tl-play").className = "btn btn-warning btn-sm"; tick(loadGeneration);
     }
-    function tick() {
-      if (!playing) return;
+    let tickCount = 0;
+    function tick(gen) {
+      if (gen !== loadGeneration || !playing) return;
+      tickCount++;
+      if (tickCount % 1 === 0) {
+        console.log("TICK LOG - tickCount: " + tickCount + " | gen: " + gen + " | loadGen: " + loadGeneration + " | playing: " + playing + " | fps: " + fps() + " | delay: " + Math.round(1000 / fps()));
+      }
       renderStep();
       timer = setTimeout(() => {
-        if (!playing) return;
+        if (gen !== loadGeneration || !playing) return;
         if (step >= timeline.length - 1) {
           if ($("tl-loop").checked) {
             step = 0;
-            tick();
+            tick(gen);
           } else {
             stopPlay();
           }
         } else {
           step++;
-          tick();
+          tick(gen);
         }
       }, Math.round(1000 / fps()));
     }
@@ -308,10 +345,18 @@
     function setStep(i) { step = Math.max(0, Math.min(i, timeline.length - 1)); renderStep(); }
 
     async function loadAll(autoplay) {
+      const currentGen = ++loadGeneration;
       stopPlay();
       $("tl-transport").style.display = "none";
       $("tl-grid").innerHTML = ""; boxes = []; timeline = [];
-      preloadCache.clear();
+      
+      // Clean up previous active preloads
+      for (const e of activePreloads.values()) {
+        if (e.state === "loading") e.controller.abort();
+        else if (e.state === "loaded" && e.objectUrl) URL.revokeObjectURL(e.objectUrl);
+      }
+      activePreloads.clear();
+
       $("tl-msg").style.display = "block"; $("tl-msg").textContent = "Loading…";
 
       const res = await GP.archive.fetchRange({
@@ -319,6 +364,8 @@
         cam: $("tl-cam").value, action: $("tl-type").value,
         sort: "oldest", maxDays: TL_MAX_DAYS, days: dayList
       });
+
+      if (currentGen !== loadGeneration) return;
 
       // Group frames by camera; honor the roster order, fall back to whatever's in the data.
       const byDev = {};
@@ -454,7 +501,7 @@
         $("tl-prev").addEventListener("click", () => { stopPlay(); setStep(step - 1); });
         $("tl-next").addEventListener("click", () => { stopPlay(); setStep(step + 1); });
         $("tl-scrub").addEventListener("input", () => { stopPlay(); setStep(Number($("tl-scrub").value)); });
-        $("tl-fps").addEventListener("change", () => { if (playing) { clearTimeout(timer); tick(); } });
+        $("tl-fps").addEventListener("change", () => { if (playing) { clearTimeout(timer); tick(loadGeneration); } });
         $("tl-cam").addEventListener("change", () => loadAll(true));
         $("tl-type").addEventListener("change", () => loadAll(true));
         from.addEventListener("change", () => { if (to.value && from.value > to.value) to.value = from.value; loadAll(true); });
