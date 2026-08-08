@@ -149,7 +149,7 @@
     let step = 0, playing = false, timer = null;
     let dayList = [];
     const camNameById = {};
-    const preloadedKeys = new Set();
+    const preloadCache = new Map();
 
     function fps() { return Number($("tl-fps").value) || DEFAULT_FPS; }
     function fillFps(sel, def) {
@@ -240,15 +240,15 @@
       preload(step + 1);
     }
     function preload(from) {
-      // Preload next 5 unique keys to optimize browser rendering during playback
-      for (let s = from; s < Math.min(from + 5, timeline.length); s++) {
+      // Preload next 15 unique keys to optimize browser rendering and buffer playback
+      for (let s = from; s < Math.min(from + 15, timeline.length); s++) {
         const ts = timeline[s];
         boxes.forEach((b) => {
           const ev = frameAt(b.frames, ts);
-          if (ev && !preloadedKeys.has(ev.key)) {
-            preloadedKeys.add(ev.key);
+          if (ev && !preloadCache.has(ev.key)) {
             const im = new Image();
             im.src = GP.archive.imageUrl(ev.key);
+            preloadCache.set(ev.key, im);
           }
         });
       }
@@ -263,12 +263,43 @@
       $("tl-play").innerHTML = GP.svgUse("gp-stop") + " Pause"; $("tl-play").className = "btn btn-warning btn-sm"; tick();
     }
     function tick() {
+      if (!playing) return;
+      
+      // Smart playback throttling: if the next frame hasn't finished loading yet,
+      // pause/buffer the timeline advancement instead of choking the browser queue.
+      const nextStep = step + 1;
+      if (nextStep < timeline.length) {
+        const nextTs = timeline[nextStep];
+        let allLoaded = true;
+        boxes.forEach((b) => {
+          const ev = frameAt(b.frames, nextTs);
+          if (ev) {
+            const cachedImg = preloadCache.get(ev.key);
+            if (cachedImg && !cachedImg.complete) {
+              allLoaded = false;
+            }
+          }
+        });
+        if (!allLoaded) {
+          timer = setTimeout(tick, 50); // check again in 50ms
+          return;
+        }
+      }
+
       renderStep();
       timer = setTimeout(() => {
         if (!playing) return;
-        if (step >= timeline.length - 1) { if ($("tl-loop").checked) step = 0; else { stopPlay(); return; } }
-        else step++;
-        tick();
+        if (step >= timeline.length - 1) {
+          if ($("tl-loop").checked) {
+            step = 0;
+            tick();
+          } else {
+            stopPlay();
+          }
+        } else {
+          step++;
+          tick();
+        }
       }, Math.round(1000 / fps()));
     }
     function togglePlay() { if (playing) stopPlay(); else startPlay(); }
@@ -278,7 +309,7 @@
       stopPlay();
       $("tl-transport").style.display = "none";
       $("tl-grid").innerHTML = ""; boxes = []; timeline = [];
-      preloadedKeys.clear();
+      preloadCache.clear();
       $("tl-msg").style.display = "block"; $("tl-msg").textContent = "Loading…";
 
       const res = await GP.archive.fetchRange({

@@ -1170,7 +1170,20 @@
         const b = archBatchKey(archFiltered[i]);
         let j = i + 1;
         if (b) { while (j < archFiltered.length && archBatchKey(archFiltered[j]) === b) j++; }
-        archGroups.push({ evs: archFiltered.slice(i, j), base: i });
+        
+        // Deduplicate the events in this batch group by device ID so a single camera
+        // never shows up multiple times inside a single multi-angle card.
+        const groupEvs = archFiltered.slice(i, j);
+        const uniqueEvs = [];
+        const seenDevs = new Set();
+        groupEvs.forEach((ev) => {
+          if (!seenDevs.has(ev.device)) {
+            seenDevs.add(ev.device);
+            uniqueEvs.push(ev);
+          }
+        });
+        
+        archGroups.push({ evs: uniqueEvs, base: i });
         i = j;
       }
     }
