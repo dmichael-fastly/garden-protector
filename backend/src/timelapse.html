@@ -221,15 +221,39 @@
       if (b.currentKey === ev.key) {
         return;
       }
-      b.currentKey = ev.key;
 
-      b.img.src = GP.archive.imageUrl(ev.key); b.img.style.display = "block"; b.ph.style.display = "none";
-      b.a.className = "a " + GP.archive.type(ev); b.a.innerHTML = GP.archive.icon(ev) + " " + esc(GP.archive.caption(ev));
-      b.t.textContent = GP.archive.localDate(ev) + " · " + GP.archive.localTime(ev);
-      b.detail.href = "/event?key=" + encodeURIComponent(ev.key);
-      b.detail.innerHTML = GP.svgUse("gp-info") + " details";
-      b.detail.style.display = "inline-flex";
-      b.overlay.style.display = "block";
+      const cachedImg = preloadCache.get(ev.key);
+      if (cachedImg) {
+        if (cachedImg.complete) {
+          // Fully loaded in memory! Draw instantly.
+          b.currentKey = ev.key;
+          b.img.src = cachedImg.src; b.img.style.display = "block"; b.ph.style.display = "none";
+          b.a.className = "a " + GP.archive.type(ev); b.a.innerHTML = GP.archive.icon(ev) + " " + esc(GP.archive.caption(ev));
+          b.t.textContent = GP.archive.localDate(ev) + " · " + GP.archive.localTime(ev);
+          b.detail.href = "/event?key=" + encodeURIComponent(ev.key);
+          b.detail.innerHTML = GP.svgUse("gp-info") + " details";
+          b.detail.style.display = "inline-flex";
+          b.overlay.style.display = "block";
+        } else {
+          // Still loading in background. Do NOT set .src on the live element to avoid network queue choking.
+          // Attach a one-shot listener to draw it the moment it finishes downloading (if still on this step).
+          cachedImg.addEventListener("load", () => {
+            if (step < timeline.length && timeline[step] === ts) {
+              renderBox(b, ts);
+            }
+          }, { once: true });
+        }
+      } else {
+        // Not in preload cache (e.g. scrubber dragged). Load and register it.
+        const im = new Image();
+        im.src = GP.archive.imageUrl(ev.key);
+        preloadCache.set(ev.key, im);
+        im.addEventListener("load", () => {
+          if (step < timeline.length && timeline[step] === ts) {
+            renderBox(b, ts);
+          }
+        }, { once: true });
+      }
     }
 
     function renderStep() {
@@ -264,28 +288,6 @@
     }
     function tick() {
       if (!playing) return;
-      
-      // Smart playback throttling: if the next frame hasn't finished loading yet,
-      // pause/buffer the timeline advancement instead of choking the browser queue.
-      const nextStep = step + 1;
-      if (nextStep < timeline.length) {
-        const nextTs = timeline[nextStep];
-        let allLoaded = true;
-        boxes.forEach((b) => {
-          const ev = frameAt(b.frames, nextTs);
-          if (ev) {
-            const cachedImg = preloadCache.get(ev.key);
-            if (cachedImg && !cachedImg.complete) {
-              allLoaded = false;
-            }
-          }
-        });
-        if (!allLoaded) {
-          timer = setTimeout(tick, 50); // check again in 50ms
-          return;
-        }
-      }
-
       renderStep();
       timer = setTimeout(() => {
         if (!playing) return;
