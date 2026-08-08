@@ -420,12 +420,15 @@ fn fos_list(
     creds: &FosCreds,
     prefix: &str,
     continuation: Option<&str>,
+    start_after: Option<&str>,
     trace_id: &str,
 ) -> Option<String> {
     let mut params: Vec<(&str, String)> =
         vec![("list-type", "2".into()), ("prefix", prefix.into())];
     if let Some(c) = continuation {
         params.push(("continuation-token", c.into()));
+    } else if let Some(sa) = start_after {
+        params.push(("start-after", sa.into()));
     }
     let cq = canonical_query(&params);
     let canonical_uri = format!("/{}", creds.bucket);
@@ -457,7 +460,7 @@ pub fn fos_list_keys(creds: &FosCreds, prefix: &str, trace_id: &str) -> Vec<Stri
     let mut keys = Vec::new();
     let mut cont: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let xml = match fos_list(creds, prefix, cont.as_deref(), trace_id) {
+        let xml = match fos_list(creds, prefix, cont.as_deref(), None, trace_id) {
             Some(x) => x,
             None => break,
         };
@@ -605,18 +608,49 @@ pub fn archive_evidence(image: &[u8], object_key: &str, trace_id: &str) {
     // bumps a per-instance health tally folded into the log (`disp/disp_fail/skip`) so a
     // SYSTEMATICALLY failing dispatch is visible as a climbing count, not just a lone warn.
     match req.send_async(FOS_BACKEND) {
-        Ok(_pending) => {
-            let tally = record_archive_put_outcome(ArchivePutOutcome::Dispatched);
-            log_evt(
-                trace_id,
-                "kv",
-                "archive_put",
-                "ok",
-                &format!(
-                    "key={} dispatched async (off-path, fire-and-forget) [{}]",
-                    object_key, tally
-                ),
-            )
+        Ok(pending) => {
+            // We MUST await the pending request, otherwise Fastly Compute's serverless sandbox
+            // terminates upon sending the response to the Pi and aborts the in-flight upload!
+            match pending.wait() {
+                Ok(response) => {
+                    let status = response.get_status();
+                    if status.is_success() {
+                        let tally = record_archive_put_outcome(ArchivePutOutcome::Dispatched);
+                        log_evt(
+                            trace_id,
+                            "kv",
+                            "archive_put",
+                            "ok",
+                            &format!(
+                                "key={} uploaded successfully (awaited) [{}]",
+                                object_key, tally
+                            ),
+                        );
+                    } else {
+                        let tally = record_archive_put_outcome(ArchivePutOutcome::DispatchFailed);
+                        log_evt(
+                            trace_id,
+                            "kv",
+                            "archive_put",
+                            "warn",
+                            &format!(
+                                "key={} upload failed with status={}: {:?} [{}]",
+                                object_key, status, response, tally
+                            ),
+                        );
+                    }
+                }
+                Err(why) => {
+                    let tally = record_archive_put_outcome(ArchivePutOutcome::DispatchFailed);
+                    log_evt(
+                        trace_id,
+                        "kv",
+                        "archive_put",
+                        "warn",
+                        &format!("key={} send failed: {} [{}]", object_key, why, tally),
+                    );
+                }
+            }
         }
         Err(e) => {
             let tally = record_archive_put_outcome(ArchivePutOutcome::DispatchFailed);
@@ -728,34 +762,105 @@ pub fn days_to_wipe(all_days: &[String], max_days: usize) -> Vec<String> {
 /// are always covered — exactly what prune needs; a very large archive may not surface the
 /// newest days in browse until older ones are swept (reduce archive volume to avoid).
 pub fn evidence_days(creds: &FosCreds, gid: &str, trace_id: &str) -> Vec<String> {
-    const MAX_DAY_PAGES: usize = 60; // FOS has no max-keys; pages are ~1000 keys each
-    let base = format!("g/{}/evidence/", gid);
     let mut days: Vec<String> = Vec::new();
-    let mut cont: Option<String> = None;
-    for _ in 0..MAX_DAY_PAGES {
-        let xml = match fos_list(creds, &base, cont.as_deref(), trace_id) {
-            Some(x) => x,
-            None => break,
-        };
-        for k in xml_inner_all(&xml, "<Key>", "</Key>") {
-            if let Some(day) = day_from_key(gid, &k) {
-                days.push(day);
+    let now = now_secs();
+
+    // We will check the last 14 days in parallel using send_async!
+    let mut pending_requests = Vec::new();
+    let mut day_strings = Vec::new();
+
+    for i in 0..14 {
+        // Calculate timestamp for this day offset
+        let target = now - (i as i64) * 86_400;
+        let dt = OffsetDateTime::from_unix_timestamp(target).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let day_str = format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day());
+
+        if let Some(prefix) = archive_day_prefix(gid, &day_str) {
+            // Build S3 ListObjectsV2 request with max-keys=1 and prefix for this day
+            let params = vec![
+                ("list-type", "2".to_string()),
+                ("max-keys", "1".to_string()), // We only need 1 key to prove existence!
+                ("prefix", prefix.clone()),
+            ];
+            let cq = canonical_query(&params);
+            let canonical_uri = format!("/{}", creds.bucket);
+
+            // Build the SigV4-signed request
+            let (amz_date, date_stamp) = amz_times(now);
+            let empty_hash = sha256_hex(b"");
+            let auth = sigv4_authorization(
+                "GET",
+                &creds.endpoint,
+                &canonical_uri,
+                &cq,
+                &empty_hash,
+                &creds.access_key,
+                &creds.secret_key,
+                &creds.region,
+                "s3",
+                &amz_date,
+                &date_stamp,
+            );
+            let url = format!("https://{}{}?{}", creds.endpoint, canonical_uri, cq);
+            let req = Request::get(url)
+                .with_header("Host", creds.endpoint.as_str())
+                .with_header("x-amz-date", amz_date.as_str())
+                .with_header("x-amz-content-sha256", empty_hash.as_str())
+                .with_header("Authorization", auth.as_str())
+                .with_pass(true); // Bypass cache for live accuracy
+
+            match req.send_async(FOS_BACKEND) {
+                Ok(pending) => {
+                    pending_requests.push(pending);
+                    day_strings.push(day_str);
+                }
+                Err(e) => {
+                    log_evt(
+                        trace_id,
+                        "archive",
+                        "days_parallel",
+                        "warn",
+                        &format!("Failed to dispatch async list for {}: {}", day_str, e),
+                    );
+                }
             }
         }
-        let truncated = xml_inner_all(&xml, "<IsTruncated>", "</IsTruncated>")
-            .first()
-            .map(|s| s == "true")
-            .unwrap_or(false);
-        cont = xml_inner_all(&xml, "<NextContinuationToken>", "</NextContinuationToken>")
-            .into_iter()
-            .next();
-        days.sort();
-        days.dedup(); // bound memory across pages (a page is mostly one day)
-        if !truncated || cont.is_none() {
-            break;
+    }
+
+    // Await all the requests and check if any keys exist for each day
+    for (pending, day_str) in pending_requests.into_iter().zip(day_strings.into_iter()) {
+        match pending.wait() {
+            Ok(resp) => {
+                if resp.get_status().is_success() {
+                    let body_bytes = resp.into_body().into_bytes();
+                    let xml = String::from_utf8_lossy(&body_bytes);
+                    let keys = xml_inner_all(&xml, "<Key>", "</Key>");
+                    if !keys.is_empty() {
+                        days.push(day_str);
+                    }
+                } else {
+                    log_evt(
+                        trace_id,
+                        "archive",
+                        "days_parallel",
+                        "warn",
+                        &format!("S3 list for {} failed with status={}", day_str, resp.get_status()),
+                    );
+                }
+            }
+            Err(e) => {
+                log_evt(
+                    trace_id,
+                    "archive",
+                    "days_parallel",
+                    "warn",
+                    &format!("Failed to await list for {}: {}", day_str, e),
+                );
+            }
         }
     }
-    days.reverse(); // newest first
+
+    // They were dispatched and evaluated in newest-first order (0..14), so no sorting is needed!
     days
 }
 

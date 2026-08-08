@@ -102,7 +102,8 @@ demo: ## Narrated end-to-end walkthrough (every decision branch, no hardware)
 	python3 scripts/demo.py
 
 deploy-edge: build ## Redeploy the Compute package to the LIVE Fastly edge (clone+activate)
-	python3 scripts/deploy_edge.py
+	cd backend && fastly compute pack --wasm-binary bin/main.wasm
+	python3 scripts/deploy_edge.py --service-id Sc5kxKKDG0QE5lcxi03gSV
 
 provision-viewer: ## Set/clear the edge viewer password from GP_VIEWER_PASSCODE (.env)
 	python3 scripts/provision_viewer_pass.py
